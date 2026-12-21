@@ -17,10 +17,15 @@ CREATE TABLE IF NOT EXISTS _wesley_migrations (
   applied_at INTEGER NOT NULL
 ) STRICT;";
 
-struct MigrationFile {
-    name: String,
-    sql: String,
-    sha256: String,
+/// A `.sql` migration file loaded from disk with its SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationFile {
+    /// Migration filename (e.g. `0001_init.sql`).
+    pub name: String,
+    /// Raw SQL contents of the migration file.
+    pub sql: String,
+    /// Lowercase hex-encoded SHA-256 digest of the file bytes.
+    pub sha256: String,
 }
 
 /// Apply pending `.sql` migrations from `migrations_dir` to the SQLite database at `db_path`.
@@ -33,11 +38,23 @@ pub fn apply_migrations(db_path: &Path, migrations_dir: &Path) -> Result<Vec<Str
         std::fs::create_dir_all(parent)?;
     }
 
-    let files = load_migration_files(migrations_dir)?;
     let mut conn = Connection::open(db_path)?;
+    apply_migrations_to_connection(&mut conn, migrations_dir)
+}
+
+/// Apply pending `.sql` migrations from `migrations_dir` to an already-open SQLite [`Connection`].
+///
+/// Migrations are sorted lexically by filename, verified against SHA-256 checksums recorded in
+/// `_wesley_migrations`, and executed transactionally. Returns the filenames of newly applied
+/// migrations in execution order.
+pub fn apply_migrations_to_connection(
+    conn: &mut Connection,
+    migrations_dir: &Path,
+) -> Result<Vec<String>, Error> {
+    let files = load_migration_files(migrations_dir)?;
     conn.execute_batch(CREATE_MIGRATIONS_TABLE_SQL)?;
 
-    let applied = load_applied_checksums(&conn)?;
+    let applied = load_applied_checksums(conn)?;
 
     // Verify all already-applied migrations before executing any pending migration.
     for file in &files {
@@ -58,14 +75,16 @@ pub fn apply_migrations(db_path: &Path, migrations_dir: &Path) -> Result<Vec<Str
             continue;
         }
         let applied_at = unix_epoch_secs();
-        execute_migration(&mut conn, &file, applied_at)?;
+        execute_migration(conn, &file, applied_at)?;
         newly_applied.push(file.name);
     }
 
     Ok(newly_applied)
 }
 
-fn load_migration_files(migrations_dir: &Path) -> Result<Vec<MigrationFile>, Error> {
+/// Load all `.sql` migration files from `migrations_dir` sorted lexically by filename,
+/// computing each file's lowercase hex SHA-256 digest.
+pub fn load_migration_files(migrations_dir: &Path) -> Result<Vec<MigrationFile>, Error> {
     let mut paths: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(migrations_dir)? {
         let entry = entry?;

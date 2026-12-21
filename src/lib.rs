@@ -6,6 +6,7 @@ pub mod apply;
 pub mod ddl;
 pub mod ir;
 pub mod migrate;
+pub mod parity;
 pub mod ts;
 
 /// Errors returned while reading Wesley IR or emitting SQLite DDL.
@@ -72,9 +73,30 @@ pub fn emit_bindings(ir_json: &str) -> Result<String, Error> {
     Ok(ts::emit_bindings(&schema))
 }
 
+/// Convenience helper: parse Wesley IR `1.0.0` JSON and emit `bun:sqlite` bindings (`db.bindings.ts`)
+/// with embedded `MIGRATIONS` loaded from `migrations_dir`.
+pub fn emit_bindings_with_migrations(
+    ir_json: &str,
+    migrations_dir: &std::path::Path,
+) -> Result<String, Error> {
+    let schema = ir::parse_ir_str(ir_json)?;
+    let migrations = apply::load_migration_files(migrations_dir)?;
+    Ok(ts::emit_bindings_with_migrations(&schema, &migrations))
+}
+
 /// Convenience helper: diff two Wesley IR `1.0.0` JSON snapshots and emit forward SQLite migration SQL.
 pub fn emit_migration(from_ir_json: &str, to_ir_json: &str) -> Result<String, Error> {
     let from = ir::parse_ir_str(from_ir_json)?;
     let to = ir::parse_ir_str(to_ir_json)?;
     Ok(migrate::emit(&from, &to))
+}
+
+/// Convenience helper: verify that applying all migrations in `migrations_dir` produces the exact
+/// same SQLite schema structure as executing fresh DDL from `ir_json`.
+pub fn check_parity(
+    ir_json: &str,
+    migrations_dir: &std::path::Path,
+) -> Result<parity::ParityReport, Error> {
+    let schema = ir::parse_ir_str(ir_json)?;
+    parity::check_parity(&schema, migrations_dir)
 }

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
+use crate::apply::MigrationFile;
 use crate::ddl::ident as sql_ident;
 use crate::ir::{Column, Schema, SqliteType, Table};
 use crate::Error;
@@ -19,14 +20,14 @@ pub fn emit_types(schema: &Schema) -> Result<String, Error> {
         doc: None,
         properties: vec![
             Property {
-                name: "version".to_string(),
+                name: "name".to_string(),
                 optional: false,
                 readonly: true,
-                ty: TsType::Number,
+                ty: TsType::String,
                 doc: None,
             },
             Property {
-                name: "name".to_string(),
+                name: "sha256".to_string(),
                 optional: false,
                 readonly: true,
                 ty: TsType::String,
@@ -53,8 +54,15 @@ pub fn emit_types(schema: &Schema) -> Result<String, Error> {
     Ok(print_module(&module)?)
 }
 
-/// Emit `bun:sqlite` `DDL`, `MIGRATIONS`, and typed `insertOrIgnore*` / `upsert*` helpers (`db.bindings.ts`).
+/// Emit `bun:sqlite` `DDL`, empty `MIGRATIONS`, `applyMigrations`, and typed
+/// `insertOrIgnore*` / `upsert*` helpers (`db.bindings.ts`).
 pub fn emit_bindings(schema: &Schema) -> String {
+    emit_bindings_with_migrations(schema, &[])
+}
+
+/// Emit `bun:sqlite` `DDL`, embedded `MIGRATIONS`, `applyMigrations`, and typed
+/// `insertOrIgnore*` / `upsert*` helpers (`db.bindings.ts`).
+pub fn emit_bindings_with_migrations(schema: &Schema, migrations: &[MigrationFile]) -> String {
     let mut out = String::from(HEADER);
     out.push_str("import type { Database } from \"bun:sqlite\";\n");
 
@@ -71,7 +79,9 @@ pub fn emit_bindings(schema: &Schema) -> String {
     let ddl = crate::ddl::emit(schema);
     let ddl_literal = serde_json::to_string(&ddl).unwrap_or_else(|_| "\"\"".to_string());
     let _ = writeln!(out, "export const DDL: string = {ddl_literal};\n");
-    out.push_str("export const MIGRATIONS: readonly Migration[] = [];\n");
+    emit_migrations_const(&mut out, migrations);
+    out.push('\n');
+    emit_apply_migrations_fn(&mut out);
 
     for table in &schema.tables {
         out.push('\n');
@@ -83,6 +93,104 @@ pub fn emit_bindings(schema: &Schema) -> String {
     }
 
     out
+}
+
+fn emit_migrations_const(out: &mut String, migrations: &[MigrationFile]) {
+    if migrations.is_empty() {
+        out.push_str("export const MIGRATIONS: readonly Migration[] = [];\n");
+        return;
+    }
+
+    out.push_str("export const MIGRATIONS: readonly Migration[] = [\n");
+    for m in migrations {
+        let name_lit = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".to_string());
+        let sha_lit = serde_json::to_string(&m.sha256).unwrap_or_else(|_| "\"\"".to_string());
+        let sql_lit = serde_json::to_string(&m.sql).unwrap_or_else(|_| "\"\"".to_string());
+        out.push_str("  {\n");
+        let _ = writeln!(out, "    name: {name_lit},");
+        let _ = writeln!(out, "    sha256: {sha_lit},");
+        let _ = writeln!(out, "    sql: {sql_lit},");
+        out.push_str("  },\n");
+    }
+    out.push_str("];\n");
+}
+
+fn emit_apply_migrations_fn(out: &mut String) {
+    out.push_str(
+        r#"export function applyMigrations(db: Database): void {
+  if (MIGRATIONS.length === 0) {
+    return;
+  }
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS _wesley_migrations (name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (name)) STRICT;"
+  );
+  const rows = db
+    .query("SELECT name, sha256 FROM _wesley_migrations")
+    .all() as Array<{ name: string; sha256: string }>;
+  const applied = new Map<string, string>();
+  for (const row of rows) {
+    applied.set(row.name, row.sha256);
+  }
+  for (const migration of MIGRATIONS) {
+    const expected = applied.get(migration.name);
+    if (expected !== undefined && expected !== migration.sha256) {
+      throw new Error(
+        `Migration ${migration.name} checksum mismatch: expected ${expected}, got ${migration.sha256}`
+      );
+    }
+  }
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.name)) {
+      continue;
+    }
+    const appliedAt = new Date().toISOString();
+    const hasExplicitTx =
+      /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE|TRANSACTION))?\s*;/im.test(
+        migration.sql
+      );
+    if (hasExplicitTx) {
+      try {
+        db.exec(migration.sql);
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // Not in an active transaction.
+        }
+        throw err;
+      }
+      db.query(
+        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES ($name, $sha256, $applied_at)"
+      ).run({
+        $name: migration.name,
+        $sha256: migration.sha256,
+        $applied_at: appliedAt,
+      });
+    } else {
+      db.exec("BEGIN;");
+      try {
+        db.exec(migration.sql);
+        db.query(
+          "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES ($name, $sha256, $applied_at)"
+        ).run({
+          $name: migration.name,
+          $sha256: migration.sha256,
+          $applied_at: appliedAt,
+        });
+        db.exec("COMMIT;");
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // Ignore rollback failure.
+        }
+        throw err;
+      }
+    }
+  }
+}
+"#,
+    );
 }
 
 fn row_interface_declaration(table: &Table) -> Declaration {

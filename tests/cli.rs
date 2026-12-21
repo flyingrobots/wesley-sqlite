@@ -272,3 +272,212 @@ fn cli_apply_applies_migrations_to_sqlite_db() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn cli_bindings_with_migrations_embeds_migrations_and_apply_helper() {
+    let dir = std::env::temp_dir().join("wesley_sqlite_cli_bindings_mig_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mig_dir = dir.join("migrations");
+    std::fs::create_dir_all(&mig_dir).expect("create migrations dir");
+
+    let ir = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Meta",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "meta", "strict": true },
+                    "wes_pk": { "columns": ["key"] }
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+    let ir_path = dir.join("schema.ir.json");
+    std::fs::write(&ir_path, ir.to_string()).expect("write ir");
+    std::fs::write(
+        mig_dir.join("0001_init.sql"),
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT NOT NULL, PRIMARY KEY (key)) STRICT;\n",
+    )
+    .expect("write 0001");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_wesley-sqlite"))
+        .args(["bindings", "--ir"])
+        .arg(&ir_path)
+        .arg("--migrations")
+        .arg(&mig_dir)
+        .output()
+        .expect("run bindings --migrations");
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    assert!(stdout.contains("\"0001_init.sql\""));
+    assert!(stdout.contains("sha256:"));
+    assert!(stdout.contains("export function applyMigrations(db: Database): void"));
+}
+
+#[test]
+fn cli_migrate_with_migrations_dir_auto_numbers_and_is_noop_when_identical() {
+    let dir = std::env::temp_dir().join("wesley_sqlite_cli_migrate_dir_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mig_dir = dir.join("migrations");
+    std::fs::create_dir_all(&mig_dir).expect("create migrations dir");
+
+    let v1 = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Meta",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "meta", "strict": true },
+                    "wes_pk": { "columns": ["key"] }
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+    let v2 = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Meta",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "meta", "strict": true },
+                    "wes_pk": { "columns": ["key"] }
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "note", "type": { "base": "String", "nullable": true, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+    let v1_path = dir.join("v1.ir.json");
+    let v2_path = dir.join("v2.ir.json");
+    std::fs::write(&v1_path, v1.to_string()).expect("write v1");
+    std::fs::write(&v2_path, v2.to_string()).expect("write v2");
+    std::fs::write(
+        mig_dir.join("0001_init.sql"),
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT NOT NULL, PRIMARY KEY (key)) STRICT;\n",
+    )
+    .expect("write 0001");
+
+    // Identical IR -> exit 0, no new file created
+    let noop = Command::new(env!("CARGO_BIN_EXE_wesley-sqlite"))
+        .args(["migrate", "--from"])
+        .arg(&v1_path)
+        .arg("--to")
+        .arg(&v1_path)
+        .arg("--migrations")
+        .arg(&mig_dir)
+        .output()
+        .expect("run migrate noop");
+    assert!(noop.status.success());
+    assert!(!mig_dir.join("0002_migration.sql").exists());
+
+    // Diff IR -> writes 0002_add_note.sql
+    let created = Command::new(env!("CARGO_BIN_EXE_wesley-sqlite"))
+        .args(["migrate", "--from"])
+        .arg(&v1_path)
+        .arg("--to")
+        .arg(&v2_path)
+        .arg("--migrations")
+        .arg(&mig_dir)
+        .args(["--name", "add-note"])
+        .output()
+        .expect("run migrate with drift");
+    assert!(
+        created.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let m2_path = mig_dir.join("0002_add_note.sql");
+    assert!(m2_path.exists(), "expected 0002_add_note.sql to be created");
+    let sql = std::fs::read_to_string(&m2_path).expect("read 0002");
+    assert_eq!(sql, "ALTER TABLE meta ADD COLUMN note TEXT;\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_parity_exits_zero_on_match_and_nonzero_on_drift() {
+    let dir = std::env::temp_dir().join("wesley_sqlite_cli_parity_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mig_dir = dir.join("migrations");
+    std::fs::create_dir_all(&mig_dir).expect("create migrations dir");
+
+    let ir = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Meta",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "meta", "strict": true },
+                    "wes_pk": { "columns": ["key"] }
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "note", "type": { "base": "String", "nullable": true, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+    let ir_path = dir.join("schema.ir.json");
+    std::fs::write(&ir_path, ir.to_string()).expect("write ir");
+    std::fs::write(
+        mig_dir.join("0001_init.sql"),
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT NOT NULL, PRIMARY KEY (key)) STRICT;\n",
+    )
+    .expect("write 0001");
+
+    // Before adding `note` migration -> parity fails
+    let fail = Command::new(env!("CARGO_BIN_EXE_wesley-sqlite"))
+        .args(["parity", "--ir"])
+        .arg(&ir_path)
+        .arg("--migrations")
+        .arg(&mig_dir)
+        .output()
+        .expect("run parity fail");
+    assert!(!fail.status.success(), "expected parity failure on drift");
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        stderr.contains("missing column #1"),
+        "expected diagnostic in stderr, got:\n{stderr}"
+    );
+
+    // Add `0002_add_note.sql` -> parity passes
+    std::fs::write(
+        mig_dir.join("0002_add_note.sql"),
+        "ALTER TABLE meta ADD COLUMN note TEXT;\n",
+    )
+    .expect("write 0002");
+
+    let pass = Command::new(env!("CARGO_BIN_EXE_wesley-sqlite"))
+        .args(["parity", "--ir"])
+        .arg(&ir_path)
+        .arg("--migrations")
+        .arg(&mig_dir)
+        .output()
+        .expect("run parity pass");
+    assert!(
+        pass.status.success(),
+        "expected parity pass, stderr:\n{}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

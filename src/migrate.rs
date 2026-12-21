@@ -6,9 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 use crate::ddl::{emit_column_def, emit_index, emit_table, emit_table_with_name, ident};
 use crate::ir::{Index, Schema, Table};
+use crate::Error;
 
 /// Emit forward SQLite migration SQL transforming `from` into `to`.
 ///
@@ -135,4 +137,63 @@ fn emit_12_step_rebuild(out: &mut String, from: &Table, to: &Table) {
 
     out.push_str("COMMIT;\n");
     out.push_str("PRAGMA foreign_keys=ON;\n");
+}
+
+/// Write `sql` as the next numbered `NNNN_<slug>.sql` migration in `migrations_dir`.
+///
+/// Returns `Ok(None)` without modifying disk when `sql` is empty.
+/// Creates `migrations_dir` if it does not yet exist.
+pub fn write_numbered_migration(
+    migrations_dir: &Path,
+    sql: &str,
+    slug: Option<&str>,
+) -> Result<Option<PathBuf>, Error> {
+    if sql.trim().is_empty() {
+        return Ok(None);
+    }
+
+    std::fs::create_dir_all(migrations_dir)?;
+
+    let mut max_num: u32 = 0;
+    for entry in std::fs::read_dir(migrations_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("sql") {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(num) = digits.parse::<u32>() {
+                max_num = max_num.max(num);
+            }
+        }
+    }
+
+    let next_num = max_num + 1;
+    let clean_slug = sanitize_slug(slug.unwrap_or("migration"));
+    let filename = format!("{next_num:04}_{clean_slug}.sql");
+    let target = migrations_dir.join(filename);
+    std::fs::write(&target, sql)?;
+    Ok(Some(target))
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "migration".to_string()
+    } else {
+        out
+    }
 }

@@ -6,16 +6,18 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  wesley-sqlite ddl [--ir <file>] [--out <file>]                       emit STRICT SQLite DDL from Wesley IR 1.0.0
-  wesley-sqlite typescript [--ir <file>] [--out <file>]                emit TypeScript row interfaces (db.types.ts)
-  wesley-sqlite bindings [--ir <file>] [--out <file>]                  emit bun:sqlite bindings (db.bindings.ts)
-  wesley-sqlite migrate --from <ir> --to <ir> [--out <file>] [--check] emit forward SQLite migration (or check drift)
-  wesley-sqlite apply --db <path> --migrations <dir>                   apply pending .sql migrations to SQLite DB
-  wesley-sqlite [--ir <file>] [--out <file>]                           alias for `wesley-sqlite ddl`
-  wesley-sqlite --version | -V                                         print version
-  wesley-sqlite --help | -h                                            print help
+  wesley-sqlite ddl [--ir <file>] [--out <file>]                                           emit STRICT SQLite DDL from Wesley IR 1.0.0
+  wesley-sqlite typescript [--ir <file>] [--out <file>]                                    emit TypeScript row interfaces (db.types.ts)
+  wesley-sqlite bindings [--ir <file>] [--migrations <dir>] [--out <file>]                 emit bun:sqlite bindings (db.bindings.ts)
+  wesley-sqlite migrate --from <ir> --to <ir> [--out <file> | --check | --migrations <dir> [--name <slug>]]
+                                                                                           emit forward SQLite migration, check drift, or write numbered migration
+  wesley-sqlite apply --db <path> --migrations <dir>                                       apply pending .sql migrations to SQLite DB
+  wesley-sqlite parity [--ir <file>] --migrations <dir>                                    verify migrated DB schema matches fresh DDL from IR
+  wesley-sqlite [--ir <file>] [--out <file>]                                               alias for `wesley-sqlite ddl`
+  wesley-sqlite --version | -V                                                             print version
+  wesley-sqlite --help | -h                                                                print help
 
-Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin (for `ddl`, `typescript`, `bindings`).";
+Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin (for `ddl`, `typescript`, `bindings`, `parity`).";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SingleIrMode {
@@ -29,6 +31,7 @@ enum Subcommand {
     SingleIr(SingleIrMode),
     Migrate,
     Apply,
+    Parity,
 }
 
 enum Command {
@@ -36,15 +39,22 @@ enum Command {
         mode: SingleIrMode,
         ir: Option<PathBuf>,
         out: Option<PathBuf>,
+        migrations: Option<PathBuf>,
     },
     Migrate {
         from: PathBuf,
         to: PathBuf,
         out: Option<PathBuf>,
         check: bool,
+        migrations: Option<PathBuf>,
+        name: Option<String>,
     },
     Apply {
         db: PathBuf,
+        migrations: PathBuf,
+    },
+    Parity {
+        ir: Option<PathBuf>,
         migrations: PathBuf,
     },
     Help,
@@ -60,6 +70,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
     let mut check = false;
     let mut db = None;
     let mut migrations = None;
+    let mut name = None;
 
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -86,13 +97,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
                     subcmd = Subcommand::Apply;
                     continue;
                 }
+                "parity" => {
+                    subcmd = Subcommand::Parity;
+                    continue;
+                }
                 "--help" | "-h" => return Ok(Command::Help),
                 "--version" | "-V" => return Ok(Command::Version),
                 _ => {}
             }
         }
         match arg.as_str() {
-            "--ir" if matches!(subcmd, Subcommand::SingleIr(_)) => {
+            "--ir" if matches!(subcmd, Subcommand::SingleIr(_) | Subcommand::Parity) => {
                 let val = args.next().ok_or("--ir requires a file path")?;
                 ir = Some(PathBuf::from(val));
             }
@@ -107,7 +122,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
             "--check" if subcmd == Subcommand::Migrate => {
                 check = true;
             }
-            "--out" if subcmd != Subcommand::Apply => {
+            "--name" if subcmd == Subcommand::Migrate => {
+                let val = args.next().ok_or("--name requires a migration slug")?;
+                name = Some(val);
+            }
+            "--out" if matches!(subcmd, Subcommand::SingleIr(_) | Subcommand::Migrate) => {
                 let val = args.next().ok_or("--out requires a file path")?;
                 out = Some(PathBuf::from(val));
             }
@@ -115,7 +134,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
                 let val = args.next().ok_or("--db requires a file path")?;
                 db = Some(PathBuf::from(val));
             }
-            "--migrations" if subcmd == Subcommand::Apply => {
+            "--migrations"
+                if matches!(
+                    subcmd,
+                    Subcommand::SingleIr(SingleIrMode::Bindings)
+                        | Subcommand::Migrate
+                        | Subcommand::Apply
+                        | Subcommand::Parity
+                ) =>
+            {
                 let val = args
                     .next()
                     .ok_or("--migrations requires a directory path")?;
@@ -128,21 +155,53 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
     }
 
     match subcmd {
-        Subcommand::SingleIr(mode) => Ok(Command::SingleIr { mode, ir, out }),
+        Subcommand::SingleIr(mode) => Ok(Command::SingleIr {
+            mode,
+            ir,
+            out,
+            migrations,
+        }),
         Subcommand::Migrate => {
             let from = from.ok_or("migrate requires --from <ir>")?;
             let to = to.ok_or("migrate requires --to <ir>")?;
+            if migrations.is_some() && (out.is_some() || check) {
+                return Err("--migrations cannot be combined with --out or --check".to_string());
+            }
+            if name.is_some() && migrations.is_none() {
+                return Err("--name requires --migrations <dir>".to_string());
+            }
             Ok(Command::Migrate {
                 from,
                 to,
                 out,
                 check,
+                migrations,
+                name,
             })
         }
         Subcommand::Apply => {
             let db = db.ok_or("apply requires --db <path>")?;
             let migrations = migrations.ok_or("apply requires --migrations <dir>")?;
             Ok(Command::Apply { db, migrations })
+        }
+        Subcommand::Parity => {
+            let migrations = migrations.ok_or("parity requires --migrations <dir>")?;
+            Ok(Command::Parity { ir, migrations })
+        }
+    }
+}
+
+fn read_ir_input(ir: Option<&Path>) -> Result<String, String> {
+    match ir {
+        Some(path) => {
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        None => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("stdin: {e}"))?;
+            Ok(buf)
         }
     }
 }
@@ -164,23 +223,20 @@ fn write_output(out: Option<&Path>, content: &str) -> Result<(), String> {
 
 fn run(cmd: &Command) -> Result<(), String> {
     match cmd {
-        Command::SingleIr { mode, ir, out } => {
-            let ir_json = match ir {
-                Some(path) => {
-                    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
-                }
-                None => {
-                    let mut buf = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buf)
-                        .map_err(|e| format!("stdin: {e}"))?;
-                    buf
-                }
-            };
+        Command::SingleIr {
+            mode,
+            ir,
+            out,
+            migrations,
+        } => {
+            let ir_json = read_ir_input(ir.as_deref())?;
             let output = match mode {
                 SingleIrMode::Ddl => wesley_sqlite::emit_ddl(&ir_json),
                 SingleIrMode::Typescript => wesley_sqlite::emit_typescript(&ir_json),
-                SingleIrMode::Bindings => wesley_sqlite::emit_bindings(&ir_json),
+                SingleIrMode::Bindings => match migrations {
+                    Some(dir) => wesley_sqlite::emit_bindings_with_migrations(&ir_json, dir),
+                    None => wesley_sqlite::emit_bindings(&ir_json),
+                },
             }
             .map_err(|e| e.to_string())?;
             write_output(out.as_deref(), &output)
@@ -190,6 +246,8 @@ fn run(cmd: &Command) -> Result<(), String> {
             to,
             out,
             check,
+            migrations,
+            name,
         } => {
             let from_json =
                 std::fs::read_to_string(from).map_err(|e| format!("{}: {e}", from.display()))?;
@@ -202,6 +260,20 @@ fn run(cmd: &Command) -> Result<(), String> {
                     Ok(())
                 } else {
                     Err("schema drift detected between --from and --to".to_string())
+                }
+            } else if let Some(dir) = migrations {
+                match wesley_sqlite::migrate::write_numbered_migration(
+                    dir,
+                    &sql,
+                    name.as_deref(),
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    Some(path) => {
+                        println!("wrote {}", path.display());
+                        Ok(())
+                    }
+                    None => Ok(()),
                 }
             } else {
                 write_output(out.as_deref(), &sql)
@@ -218,6 +290,19 @@ fn run(cmd: &Command) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        Command::Parity { ir, migrations } => {
+            let ir_json = read_ir_input(ir.as_deref())?;
+            let report =
+                wesley_sqlite::check_parity(&ir_json, migrations).map_err(|e| e.to_string())?;
+            if report.is_match() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "schema parity mismatch between migrations and fresh DDL:\n  - {}",
+                    report.diffs.join("\n  - ")
+                ))
+            }
         }
         Command::Help | Command::Version => Ok(()),
     }
