@@ -6,21 +6,29 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  wesley-sqlite ddl [--ir <file>] [--out <file>]               emit STRICT SQLite DDL from Wesley IR 1.0.0
-  wesley-sqlite typescript [--ir <file>] [--out <file>]        emit TypeScript row interfaces (db.types.ts)
-  wesley-sqlite bindings [--ir <file>] [--out <file>]          emit bun:sqlite bindings (db.bindings.ts)
-  wesley-sqlite migrate --from <ir> --to <ir> [--out <file>]   emit forward SQLite migration between two IR snapshots
-  wesley-sqlite [--ir <file>] [--out <file>]                   alias for `wesley-sqlite ddl`
-  wesley-sqlite --version | -V                                 print version
-  wesley-sqlite --help | -h                                    print help
+  wesley-sqlite ddl [--ir <file>] [--out <file>]                       emit STRICT SQLite DDL from Wesley IR 1.0.0
+  wesley-sqlite typescript [--ir <file>] [--out <file>]                emit TypeScript row interfaces (db.types.ts)
+  wesley-sqlite bindings [--ir <file>] [--out <file>]                  emit bun:sqlite bindings (db.bindings.ts)
+  wesley-sqlite migrate --from <ir> --to <ir> [--out <file>] [--check] emit forward SQLite migration (or check drift)
+  wesley-sqlite apply --db <path> --migrations <dir>                   apply pending .sql migrations to SQLite DB
+  wesley-sqlite [--ir <file>] [--out <file>]                           alias for `wesley-sqlite ddl`
+  wesley-sqlite --version | -V                                         print version
+  wesley-sqlite --help | -h                                            print help
 
 Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin (for `ddl`, `typescript`, `bindings`).";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SingleIrMode {
     Ddl,
     Typescript,
     Bindings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subcommand {
+    SingleIr(SingleIrMode),
+    Migrate,
+    Apply,
 }
 
 enum Command {
@@ -33,18 +41,25 @@ enum Command {
         from: PathBuf,
         to: PathBuf,
         out: Option<PathBuf>,
+        check: bool,
+    },
+    Apply {
+        db: PathBuf,
+        migrations: PathBuf,
     },
     Help,
     Version,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
-    let mut is_migrate = false;
-    let mut mode = SingleIrMode::Ddl;
+    let mut subcmd = Subcommand::SingleIr(SingleIrMode::Ddl);
     let mut ir = None;
     let mut from = None;
     let mut to = None;
     let mut out = None;
+    let mut check = false;
+    let mut db = None;
+    let mut migrations = None;
 
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -52,19 +67,23 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
             first = false;
             match arg.as_str() {
                 "ddl" => {
-                    mode = SingleIrMode::Ddl;
+                    subcmd = Subcommand::SingleIr(SingleIrMode::Ddl);
                     continue;
                 }
                 "typescript" => {
-                    mode = SingleIrMode::Typescript;
+                    subcmd = Subcommand::SingleIr(SingleIrMode::Typescript);
                     continue;
                 }
                 "bindings" => {
-                    mode = SingleIrMode::Bindings;
+                    subcmd = Subcommand::SingleIr(SingleIrMode::Bindings);
                     continue;
                 }
                 "migrate" => {
-                    is_migrate = true;
+                    subcmd = Subcommand::Migrate;
+                    continue;
+                }
+                "apply" => {
+                    subcmd = Subcommand::Apply;
                     continue;
                 }
                 "--help" | "-h" => return Ok(Command::Help),
@@ -73,21 +92,34 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
             }
         }
         match arg.as_str() {
-            "--ir" if !is_migrate => {
+            "--ir" if matches!(subcmd, Subcommand::SingleIr(_)) => {
                 let val = args.next().ok_or("--ir requires a file path")?;
                 ir = Some(PathBuf::from(val));
             }
-            "--from" if is_migrate => {
+            "--from" if subcmd == Subcommand::Migrate => {
                 let val = args.next().ok_or("--from requires a file path")?;
                 from = Some(PathBuf::from(val));
             }
-            "--to" if is_migrate => {
+            "--to" if subcmd == Subcommand::Migrate => {
                 let val = args.next().ok_or("--to requires a file path")?;
                 to = Some(PathBuf::from(val));
             }
-            "--out" => {
+            "--check" if subcmd == Subcommand::Migrate => {
+                check = true;
+            }
+            "--out" if subcmd != Subcommand::Apply => {
                 let val = args.next().ok_or("--out requires a file path")?;
                 out = Some(PathBuf::from(val));
+            }
+            "--db" if subcmd == Subcommand::Apply => {
+                let val = args.next().ok_or("--db requires a file path")?;
+                db = Some(PathBuf::from(val));
+            }
+            "--migrations" if subcmd == Subcommand::Apply => {
+                let val = args
+                    .next()
+                    .ok_or("--migrations requires a directory path")?;
+                migrations = Some(PathBuf::from(val));
             }
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
@@ -95,12 +127,23 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
         }
     }
 
-    if is_migrate {
-        let from = from.ok_or("migrate requires --from <ir>")?;
-        let to = to.ok_or("migrate requires --to <ir>")?;
-        Ok(Command::Migrate { from, to, out })
-    } else {
-        Ok(Command::SingleIr { mode, ir, out })
+    match subcmd {
+        Subcommand::SingleIr(mode) => Ok(Command::SingleIr { mode, ir, out }),
+        Subcommand::Migrate => {
+            let from = from.ok_or("migrate requires --from <ir>")?;
+            let to = to.ok_or("migrate requires --to <ir>")?;
+            Ok(Command::Migrate {
+                from,
+                to,
+                out,
+                check,
+            })
+        }
+        Subcommand::Apply => {
+            let db = db.ok_or("apply requires --db <path>")?;
+            let migrations = migrations.ok_or("apply requires --migrations <dir>")?;
+            Ok(Command::Apply { db, migrations })
+        }
     }
 }
 
@@ -142,14 +185,39 @@ fn run(cmd: &Command) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             write_output(out.as_deref(), &output)
         }
-        Command::Migrate { from, to, out } => {
+        Command::Migrate {
+            from,
+            to,
+            out,
+            check,
+        } => {
             let from_json =
                 std::fs::read_to_string(from).map_err(|e| format!("{}: {e}", from.display()))?;
             let to_json =
                 std::fs::read_to_string(to).map_err(|e| format!("{}: {e}", to.display()))?;
             let sql =
                 wesley_sqlite::emit_migration(&from_json, &to_json).map_err(|e| e.to_string())?;
-            write_output(out.as_deref(), &sql)
+            if *check {
+                if sql.is_empty() {
+                    Ok(())
+                } else {
+                    Err("schema drift detected between --from and --to".to_string())
+                }
+            } else {
+                write_output(out.as_deref(), &sql)
+            }
+        }
+        Command::Apply { db, migrations } => {
+            let applied = wesley_sqlite::apply::apply_migrations(db, migrations)
+                .map_err(|e| e.to_string())?;
+            if applied.is_empty() {
+                println!("no pending migrations");
+            } else {
+                for name in applied {
+                    println!("applied {name}");
+                }
+            }
+            Ok(())
         }
         Command::Help | Command::Version => Ok(()),
     }

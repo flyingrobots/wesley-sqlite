@@ -21,11 +21,22 @@ wesley-sqlite typescript --ir db.ir.json --out src/gen/db/db.types.ts
 wesley-sqlite bindings   --ir db.ir.json --out src/gen/db/db.bindings.ts
 ```
 
-Emit a forward migration between two IR snapshots:
+Emit a forward migration between two IR snapshots, or check for schema drift:
 
 ```sh
 wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --out migrations/0002.sql
+wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --check
 ```
+
+Apply pending `.sql` migrations to a SQLite database (tracking `(name, sha256, applied_at)` in `_wesley_migrations`):
+
+```sh
+wesley-sqlite apply --db app.db --migrations migrations/
+```
+
+## Agent Skill
+
+An agent skill is included at [`skills/wesley-sqlite/SKILL.md`](skills/wesley-sqlite/SKILL.md) covering the full SDL → IR `1.0.0` → DDL / migrations / TypeScript bindings → `apply` workflow.
 
 ## GraphQL SDL Directives
 
