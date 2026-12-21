@@ -266,8 +266,8 @@ fn generated_typescript_typechecks_with_tsc_strict() {
     | Record<string, string | bigint | Uint8Array | number | boolean | null>;
 
   export interface Statement {
-    run(params?: SQLQueryBindings): void;
-    all(params?: SQLQueryBindings): unknown[];
+    run(...params: SQLQueryBindings[]): void;
+    all(...params: SQLQueryBindings[]): unknown[];
   }
 
   export class Database {
@@ -405,6 +405,16 @@ const db = new Database(":memory:");
 applyMigrations(db);
 // Idempotent second call
 applyMigrations(db);
+
+// Also verify strict: true mode (as used by bun:sqlite consumers like gh-profile)
+const strictDb = new Database(":memory:", { strict: true });
+applyMigrations(strictDb);
+applyMigrations(strictDb);
+const strictCount = strictDb.query("SELECT count(*) as c FROM _wesley_migrations").get() as { c: number };
+if (strictCount.c !== 2) {
+  throw new Error(`expected 2 migrations in strict mode, got ${strictCount.c}`);
+}
+strictDb.close();
 
 upsertRepoSnapshot(db, {
   run: "r1",

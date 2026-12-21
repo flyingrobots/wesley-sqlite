@@ -160,23 +160,15 @@ fn emit_apply_migrations_fn(out: &mut String) {
         throw err;
       }
       db.query(
-        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES ($name, $sha256, $applied_at)"
-      ).run({
-        $name: migration.name,
-        $sha256: migration.sha256,
-        $applied_at: appliedAt,
-      });
+        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?, ?, ?)"
+      ).run(migration.name, migration.sha256, appliedAt);
     } else {
       db.exec("BEGIN;");
       try {
         db.exec(migration.sql);
         db.query(
-          "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES ($name, $sha256, $applied_at)"
-        ).run({
-          $name: migration.name,
-          $sha256: migration.sha256,
-          $applied_at: appliedAt,
-        });
+          "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?, ?, ?)"
+        ).run(migration.name, migration.sha256, appliedAt);
         db.exec("COMMIT;");
       } catch (err) {
         try {
