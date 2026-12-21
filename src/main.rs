@@ -1,4 +1,4 @@
-//! `wesley-sqlite`: reads Wesley IR `1.0.0` and emits `STRICT` SQLite DDL and migrations.
+//! `wesley-sqlite`: reads Wesley IR `1.0.0` and emits `STRICT` SQLite DDL, migrations, and TypeScript bindings.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,15 +7,25 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   wesley-sqlite ddl [--ir <file>] [--out <file>]               emit STRICT SQLite DDL from Wesley IR 1.0.0
+  wesley-sqlite typescript [--ir <file>] [--out <file>]        emit TypeScript row interfaces (db.types.ts)
+  wesley-sqlite bindings [--ir <file>] [--out <file>]          emit bun:sqlite bindings (db.bindings.ts)
   wesley-sqlite migrate --from <ir> --to <ir> [--out <file>]   emit forward SQLite migration between two IR snapshots
   wesley-sqlite [--ir <file>] [--out <file>]                   alias for `wesley-sqlite ddl`
   wesley-sqlite --version | -V                                 print version
   wesley-sqlite --help | -h                                    print help
 
-Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin (for `ddl`).";
+Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin (for `ddl`, `typescript`, `bindings`).";
+
+#[derive(Clone, Copy)]
+enum SingleIrMode {
+    Ddl,
+    Typescript,
+    Bindings,
+}
 
 enum Command {
-    Ddl {
+    SingleIr {
+        mode: SingleIrMode,
         ir: Option<PathBuf>,
         out: Option<PathBuf>,
     },
@@ -30,6 +40,7 @@ enum Command {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut is_migrate = false;
+    let mut mode = SingleIrMode::Ddl;
     let mut ir = None;
     let mut from = None;
     let mut to = None;
@@ -40,7 +51,18 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
         if first {
             first = false;
             match arg.as_str() {
-                "ddl" => continue,
+                "ddl" => {
+                    mode = SingleIrMode::Ddl;
+                    continue;
+                }
+                "typescript" => {
+                    mode = SingleIrMode::Typescript;
+                    continue;
+                }
+                "bindings" => {
+                    mode = SingleIrMode::Bindings;
+                    continue;
+                }
                 "migrate" => {
                     is_migrate = true;
                     continue;
@@ -78,28 +100,28 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
         let to = to.ok_or("migrate requires --to <ir>")?;
         Ok(Command::Migrate { from, to, out })
     } else {
-        Ok(Command::Ddl { ir, out })
+        Ok(Command::SingleIr { mode, ir, out })
     }
 }
 
-fn write_output(out: Option<&Path>, sql: &str) -> Result<(), String> {
+fn write_output(out: Option<&Path>, content: &str) -> Result<(), String> {
     match out {
         Some(path) => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            std::fs::write(path, sql).map_err(|e| format!("{}: {e}", path.display()))
+            std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
         }
         None => std::io::stdout()
-            .write_all(sql.as_bytes())
+            .write_all(content.as_bytes())
             .map_err(|e| format!("stdout: {e}")),
     }
 }
 
 fn run(cmd: &Command) -> Result<(), String> {
     match cmd {
-        Command::Ddl { ir, out } => {
+        Command::SingleIr { mode, ir, out } => {
             let ir_json = match ir {
                 Some(path) => {
                     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
@@ -112,8 +134,13 @@ fn run(cmd: &Command) -> Result<(), String> {
                     buf
                 }
             };
-            let ddl = wesley_sqlite::emit_ddl(&ir_json).map_err(|e| e.to_string())?;
-            write_output(out.as_deref(), &ddl)
+            let output = match mode {
+                SingleIrMode::Ddl => wesley_sqlite::emit_ddl(&ir_json),
+                SingleIrMode::Typescript => wesley_sqlite::emit_typescript(&ir_json),
+                SingleIrMode::Bindings => wesley_sqlite::emit_bindings(&ir_json),
+            }
+            .map_err(|e| e.to_string())?;
+            write_output(out.as_deref(), &output)
         }
         Command::Migrate { from, to, out } => {
             let from_json =

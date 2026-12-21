@@ -14,6 +14,13 @@ Or read from a file and print to stdout:
 wesley-sqlite ddl --ir db.ir.json
 ```
 
+Emit TypeScript row interfaces (`db.types.ts`) and `bun:sqlite` bindings (`db.bindings.ts`):
+
+```sh
+wesley-sqlite typescript --ir db.ir.json --out src/gen/db/db.types.ts
+wesley-sqlite bindings   --ir db.ir.json --out src/gen/db/db.bindings.ts
+```
+
 Emit a forward migration between two IR snapshots:
 
 ```sh
