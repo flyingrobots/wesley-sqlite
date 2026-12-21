@@ -67,7 +67,7 @@ fn emit_index(out: &mut String, table_name: &str, index: &Index) {
     );
 }
 
-fn ident(name: &str) -> String {
+pub(crate) fn ident(name: &str) -> String {
     let simple = !name.is_empty()
         && name
             .bytes()
