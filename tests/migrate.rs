@@ -27,7 +27,10 @@ fn base_user_ir(fields: Value, pk: Value, indexes: Value) -> Value {
     })
 }
 
-fn table_schema_snapshot(conn: &Connection, table: &str) -> Vec<(String, String, i64, Option<String>, i64)> {
+fn table_schema_snapshot(
+    conn: &Connection,
+    table: &str,
+) -> Vec<(String, String, i64, Option<String>, i64)> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .expect("prepare table_info");
@@ -92,7 +95,8 @@ fn additive_column_emits_alter_table_add_column_and_preserves_data() {
         Value::Null,
     );
 
-    let migration = emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
+    let migration =
+        emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
     assert_eq!(
         migration,
         "ALTER TABLE users ADD COLUMN bio TEXT;\nALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';\n"
@@ -110,11 +114,16 @@ fn additive_column_emits_alter_table_add_column_and_preserves_data() {
     conn.execute_batch(&migration).expect("apply migration");
 
     let row: (i64, String, Option<String>, String) = conn
-        .query_row("SELECT id, email, bio, role FROM users WHERE id = 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+        .query_row(
+            "SELECT id, email, bio, role FROM users WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .expect("select migrated row");
-    assert_eq!(row, (1, "ada@example.com".to_string(), None, "member".to_string()));
+    assert_eq!(
+        row,
+        (1, "ada@example.com".to_string(), None, "member".to_string())
+    );
 
     // Verify schema parity with fresh emit_ddl(to_ir)
     let fresh = Connection::open_in_memory().expect("open fresh sqlite");
@@ -155,12 +164,17 @@ fn index_add_and_drop_updates_indexes_without_rebuild() {
         ]),
     );
 
-    let migration = emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
+    let migration =
+        emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
     assert!(!migration.contains("PRAGMA foreign_keys=OFF"));
     assert!(migration.contains("DROP INDEX IF EXISTS idx_users_legacy;"));
     assert!(migration.contains("DROP INDEX IF EXISTS idx_users_email;"));
-    assert!(migration.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);"));
-    assert!(migration.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_handle ON users (handle);"));
+    assert!(
+        migration.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);")
+    );
+    assert!(
+        migration.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_handle ON users (handle);")
+    );
 
     let conn = Connection::open_in_memory().expect("open sqlite");
     conn.execute_batch(&emit_ddl(&from_ir.to_string()).expect("from ddl"))
@@ -197,14 +211,17 @@ fn pk_change_emits_12_step_rebuild_and_preserves_data_and_indexes() {
         json!([{ "name": "idx_users_email", "columns": ["email"], "unique": true }]),
     );
 
-    let migration = emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
+    let migration =
+        emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
     assert!(migration.contains("PRAGMA foreign_keys=OFF;"));
     assert!(migration.contains("BEGIN;"));
     assert!(migration.contains("CREATE TABLE"));
     assert!(migration.contains("INSERT INTO"));
     assert!(migration.contains("DROP TABLE users;"));
     assert!(migration.contains("RENAME TO users;"));
-    assert!(migration.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);"));
+    assert!(
+        migration.contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);")
+    );
     assert!(migration.contains("COMMIT;"));
     assert!(migration.contains("PRAGMA foreign_keys=ON;"));
 
@@ -267,7 +284,8 @@ fn column_type_nullability_and_drop_emit_12_step_rebuild_and_preserve_data() {
         Value::Null,
     );
 
-    let migration = emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
+    let migration =
+        emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("emit_migration");
     assert!(migration.contains("PRAGMA foreign_keys=OFF;"));
     assert!(migration.contains("DROP TABLE users;"));
     assert!(migration.contains("PRAGMA foreign_keys=ON;"));

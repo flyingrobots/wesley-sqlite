@@ -1,32 +1,39 @@
-//! `wesley-sqlite`: reads Wesley IR `1.0.0` and emits `STRICT` SQLite DDL.
+//! `wesley-sqlite`: reads Wesley IR `1.0.0` and emits `STRICT` SQLite DDL and migrations.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
-  wesley-sqlite ddl [--ir <file>] [--out <file>]   emit STRICT SQLite DDL from Wesley IR 1.0.0
-  wesley-sqlite [--ir <file>] [--out <file>]       alias for `wesley-sqlite ddl`
-  wesley-sqlite --version | -V                     print version
-  wesley-sqlite --help | -h                        print help
+  wesley-sqlite ddl [--ir <file>] [--out <file>]               emit STRICT SQLite DDL from Wesley IR 1.0.0
+  wesley-sqlite migrate --from <ir> --to <ir> [--out <file>]   emit forward SQLite migration between two IR snapshots
+  wesley-sqlite [--ir <file>] [--out <file>]                   alias for `wesley-sqlite ddl`
+  wesley-sqlite --version | -V                                 print version
+  wesley-sqlite --help | -h                                    print help
 
-Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin.";
+Reads Wesley IR (`wesley schema lower --json`) from --ir or stdin (for `ddl`).";
 
-struct Args {
-    ir: Option<PathBuf>,
-    out: Option<PathBuf>,
-    help: bool,
-    version: bool,
+enum Command {
+    Ddl {
+        ir: Option<PathBuf>,
+        out: Option<PathBuf>,
+    },
+    Migrate {
+        from: PathBuf,
+        to: PathBuf,
+        out: Option<PathBuf>,
+    },
+    Help,
+    Version,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut parsed = Args {
-        ir: None,
-        out: None,
-        help: false,
-        version: false,
-    };
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut is_migrate = false;
+    let mut ir = None;
+    let mut from = None;
+    let mut to = None;
+    let mut out = None;
 
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -34,98 +41,117 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             first = false;
             match arg.as_str() {
                 "ddl" => continue,
-                "--help" | "-h" => {
-                    parsed.help = true;
-                    return Ok(parsed);
+                "migrate" => {
+                    is_migrate = true;
+                    continue;
                 }
-                "--version" | "-V" => {
-                    parsed.version = true;
-                    return Ok(parsed);
-                }
+                "--help" | "-h" => return Ok(Command::Help),
+                "--version" | "-V" => return Ok(Command::Version),
                 _ => {}
             }
         }
         match arg.as_str() {
-            "--ir" => {
+            "--ir" if !is_migrate => {
                 let val = args.next().ok_or("--ir requires a file path")?;
-                parsed.ir = Some(PathBuf::from(val));
+                ir = Some(PathBuf::from(val));
+            }
+            "--from" if is_migrate => {
+                let val = args.next().ok_or("--from requires a file path")?;
+                from = Some(PathBuf::from(val));
+            }
+            "--to" if is_migrate => {
+                let val = args.next().ok_or("--to requires a file path")?;
+                to = Some(PathBuf::from(val));
             }
             "--out" => {
                 let val = args.next().ok_or("--out requires a file path")?;
-                parsed.out = Some(PathBuf::from(val));
+                out = Some(PathBuf::from(val));
             }
-            "--help" | "-h" => {
-                parsed.help = true;
-                return Ok(parsed);
-            }
-            "--version" | "-V" => {
-                parsed.version = true;
-                return Ok(parsed);
-            }
+            "--help" | "-h" => return Ok(Command::Help),
+            "--version" | "-V" => return Ok(Command::Version),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
 
-    Ok(parsed)
+    if is_migrate {
+        let from = from.ok_or("migrate requires --from <ir>")?;
+        let to = to.ok_or("migrate requires --to <ir>")?;
+        Ok(Command::Migrate { from, to, out })
+    } else {
+        Ok(Command::Ddl { ir, out })
+    }
 }
 
-fn run(args: &Args) -> Result<(), String> {
-    let ir_json = match &args.ir {
-        Some(path) => {
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
-        }
-        None => {
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("stdin: {e}"))?;
-            buf
-        }
-    };
-
-    let ddl = wesley_sqlite::emit_ddl(&ir_json).map_err(|e| e.to_string())?;
-
-    match &args.out {
+fn write_output(out: Option<&Path>, sql: &str) -> Result<(), String> {
+    match out {
         Some(path) => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            std::fs::write(path, ddl).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::write(path, sql).map_err(|e| format!("{}: {e}", path.display()))
         }
-        None => {
-            std::io::stdout()
-                .write_all(ddl.as_bytes())
-                .map_err(|e| format!("stdout: {e}"))?;
-        }
+        None => std::io::stdout()
+            .write_all(sql.as_bytes())
+            .map_err(|e| format!("stdout: {e}")),
     }
+}
 
-    Ok(())
+fn run(cmd: &Command) -> Result<(), String> {
+    match cmd {
+        Command::Ddl { ir, out } => {
+            let ir_json = match ir {
+                Some(path) => {
+                    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
+                }
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("stdin: {e}"))?;
+                    buf
+                }
+            };
+            let ddl = wesley_sqlite::emit_ddl(&ir_json).map_err(|e| e.to_string())?;
+            write_output(out.as_deref(), &ddl)
+        }
+        Command::Migrate { from, to, out } => {
+            let from_json =
+                std::fs::read_to_string(from).map_err(|e| format!("{}: {e}", from.display()))?;
+            let to_json =
+                std::fs::read_to_string(to).map_err(|e| format!("{}: {e}", to.display()))?;
+            let sql =
+                wesley_sqlite::emit_migration(&from_json, &to_json).map_err(|e| e.to_string())?;
+            write_output(out.as_deref(), &sql)
+        }
+        Command::Help | Command::Version => Ok(()),
+    }
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(a) => a,
+    let cmd = match parse_args(std::env::args().skip(1)) {
+        Ok(c) => c,
         Err(msg) => {
             eprintln!("wesley-sqlite: {msg}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
 
-    if args.help {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    if args.version {
-        println!("wesley-sqlite {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("wesley-sqlite: {msg}");
-            ExitCode::FAILURE
+    match cmd {
+        Command::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
         }
+        Command::Version => {
+            println!("wesley-sqlite {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        _ => match run(&cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("wesley-sqlite: {msg}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
