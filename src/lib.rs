@@ -2,6 +2,7 @@
 
 #![deny(missing_docs)]
 
+pub mod apply;
 pub mod ddl;
 pub mod ir;
 pub mod migrate;
@@ -35,6 +36,22 @@ pub enum Error {
     /// Failed to build or print TypeScript syntax tree.
     #[error("typescript syntax error: {0}")]
     TypeScript(#[from] wesley_typescript_syntax::Error),
+    /// Filesystem I/O error while reading migrations or preparing database directory.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// SQLite error while opening or migrating database.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// An already-applied migration file was modified on disk.
+    #[error("migration `{name}` checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        /// Migration filename.
+        name: String,
+        /// Recorded SHA-256 hex digest in `_wesley_migrations`.
+        expected: String,
+        /// Current SHA-256 hex digest on disk.
+        actual: String,
+    },
 }
 
 /// Convenience helper: parse Wesley IR `1.0.0` JSON and emit `STRICT` SQLite DDL.

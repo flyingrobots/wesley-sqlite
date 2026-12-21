@@ -1,0 +1,156 @@
+//! Transactional SQLite migration runner with SHA-256 verification.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+
+use crate::Error;
+
+const CREATE_MIGRATIONS_TABLE_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS _wesley_migrations (
+  name TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  applied_at INTEGER NOT NULL
+) STRICT;";
+
+struct MigrationFile {
+    name: String,
+    sql: String,
+    sha256: String,
+}
+
+/// Apply pending `.sql` migrations from `migrations_dir` to the SQLite database at `db_path`.
+///
+/// Migrations are sorted lexically by filename, verified against SHA-256 checksums recorded in
+/// `_wesley_migrations`, and executed transactionally. Returns the filenames of newly applied
+/// migrations in execution order.
+pub fn apply_migrations(db_path: &Path, migrations_dir: &Path) -> Result<Vec<String>, Error> {
+    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let files = load_migration_files(migrations_dir)?;
+    let mut conn = Connection::open(db_path)?;
+    conn.execute_batch(CREATE_MIGRATIONS_TABLE_SQL)?;
+
+    let applied = load_applied_checksums(&conn)?;
+
+    // Verify all already-applied migrations before executing any pending migration.
+    for file in &files {
+        if let Some(expected) = applied.get(&file.name) {
+            if expected != &file.sha256 {
+                return Err(Error::ChecksumMismatch {
+                    name: file.name.clone(),
+                    expected: expected.clone(),
+                    actual: file.sha256.clone(),
+                });
+            }
+        }
+    }
+
+    let mut newly_applied = Vec::new();
+    for file in files {
+        if applied.contains_key(&file.name) {
+            continue;
+        }
+        let applied_at = unix_epoch_secs();
+        execute_migration(&mut conn, &file, applied_at)?;
+        newly_applied.push(file.name);
+    }
+
+    Ok(newly_applied)
+}
+
+fn load_migration_files(migrations_dir: &Path) -> Result<Vec<MigrationFile>, Error> {
+    let mut paths: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(migrations_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("sql") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            paths.push((name, path));
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut files = Vec::with_capacity(paths.len());
+    for (name, path) in paths {
+        let bytes = std::fs::read(&path)?;
+        let sha256 = sha256_hex(&bytes);
+        let sql = String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        files.push(MigrationFile { name, sql, sha256 });
+    }
+    Ok(files)
+}
+
+fn load_applied_checksums(conn: &Connection) -> Result<HashMap<String, String>, Error> {
+    let mut stmt = conn.prepare("SELECT name, sha256 FROM _wesley_migrations")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (name, sha256) = row?;
+        map.insert(name, sha256);
+    }
+    Ok(map)
+}
+
+fn execute_migration(
+    conn: &mut Connection,
+    file: &MigrationFile,
+    applied_at: i64,
+) -> Result<(), Error> {
+    if contains_explicit_transaction(&file.sql) {
+        if let Err(err) = conn.execute_batch(&file.sql) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            return Err(err.into());
+        }
+        conn.execute(
+            "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?1, ?2, ?3)",
+            params![file.name, file.sha256, applied_at],
+        )?;
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(&file.sql)?;
+    tx.execute(
+        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?1, ?2, ?3)",
+        params![file.name, file.sha256, applied_at],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn contains_explicit_transaction(sql: &str) -> bool {
+    sql.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("BEGIN;")
+            || trimmed.eq_ignore_ascii_case("BEGIN TRANSACTION;")
+            || trimmed.eq_ignore_ascii_case("BEGIN IMMEDIATE;")
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn unix_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
