@@ -1,0 +1,138 @@
+//! Deterministic IR-to-IR SQLite migration emitter.
+//!
+//! Emits `ALTER TABLE ... ADD COLUMN` and `CREATE`/`DROP INDEX` for additive
+//! changes, and transactional 12-step table rebuilds for structural changes
+//! (primary key, column type/nullability/default, or column removal).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+use crate::ddl::{emit_column_def, emit_index, emit_table, emit_table_with_name, ident};
+use crate::ir::{Index, Schema, Table};
+
+/// Emit forward SQLite migration SQL transforming `from` into `to`.
+///
+/// Returns an empty string when `from` and `to` represent the same schema.
+pub fn emit(from: &Schema, to: &Schema) -> String {
+    let mut out = String::new();
+
+    let from_tables: HashMap<&str, &Table> =
+        from.tables.iter().map(|t| (t.name.as_str(), t)).collect();
+    let to_tables: HashMap<&str, &Table> = to.tables.iter().map(|t| (t.name.as_str(), t)).collect();
+
+    // 1. Dropped tables (in `from` order).
+    for table in &from.tables {
+        if !to_tables.contains_key(table.name.as_str()) {
+            let _ = writeln!(out, "DROP TABLE IF EXISTS {};", ident(&table.name));
+        }
+    }
+
+    // 2. Added or modified tables (in `to` order).
+    for to_table in &to.tables {
+        match from_tables.get(to_table.name.as_str()) {
+            None => {
+                emit_table(&mut out, to_table);
+                for index in &to_table.indexes {
+                    emit_index(&mut out, &to_table.name, index);
+                }
+            }
+            Some(from_table) => {
+                if from_table == &to_table {
+                    continue;
+                }
+                emit_table_diff(&mut out, from_table, to_table);
+            }
+        }
+    }
+
+    out
+}
+
+fn emit_table_diff(out: &mut String, from: &Table, to: &Table) {
+    if needs_rebuild(from, to) {
+        emit_12_step_rebuild(out, from, to);
+        return;
+    }
+
+    // Additive columns (appended at the end).
+    let tbl = ident(&to.name);
+    for col in &to.columns[from.columns.len()..] {
+        let _ = write!(out, "ALTER TABLE {tbl} ADD COLUMN ");
+        emit_column_def(out, col);
+        out.push_str(";\n");
+    }
+
+    // Index diff.
+    let from_idx: HashMap<&str, &Index> =
+        from.indexes.iter().map(|i| (i.name.as_str(), i)).collect();
+    let to_idx: HashMap<&str, &Index> = to.indexes.iter().map(|i| (i.name.as_str(), i)).collect();
+
+    for index in &from.indexes {
+        let keep = to_idx.get(index.name.as_str()).is_some_and(|t| *t == index);
+        if !keep {
+            let _ = writeln!(out, "DROP INDEX IF EXISTS {};", ident(&index.name));
+        }
+    }
+
+    for index in &to.indexes {
+        let unchanged = from_idx
+            .get(index.name.as_str())
+            .is_some_and(|f| *f == index);
+        if !unchanged {
+            emit_index(out, &to.name, index);
+        }
+    }
+}
+
+fn needs_rebuild(from: &Table, to: &Table) -> bool {
+    if from.strict != to.strict || from.primary_key != to.primary_key {
+        return true;
+    }
+    if to.columns.len() < from.columns.len() {
+        return true;
+    }
+    // Existing columns must match in order and definition for ADD COLUMN to suffice.
+    if to.columns[..from.columns.len()] != from.columns[..] {
+        return true;
+    }
+    // SQLite ADD COLUMN cannot add a NOT NULL column without a DEFAULT.
+    to.columns[from.columns.len()..]
+        .iter()
+        .any(|c| !c.nullable && c.default.is_none())
+}
+
+fn emit_12_step_rebuild(out: &mut String, from: &Table, to: &Table) {
+    let temp_name = format!("_{}_new", to.name);
+    let temp_ident = ident(&temp_name);
+    let table_ident = ident(&to.name);
+
+    let from_col_names: HashSet<&str> = from.columns.iter().map(|c| c.name.as_str()).collect();
+    let common_cols: Vec<String> = to
+        .columns
+        .iter()
+        .filter(|c| from_col_names.contains(c.name.as_str()))
+        .map(|c| ident(&c.name))
+        .collect();
+
+    out.push_str("PRAGMA foreign_keys=OFF;\n");
+    out.push_str("BEGIN;\n");
+    emit_table_with_name(out, &temp_name, to, false);
+
+    if !common_cols.is_empty() {
+        let col_list = common_cols.join(", ");
+        let _ = writeln!(
+            out,
+            "INSERT INTO {temp_ident} ({col_list}) SELECT {col_list} FROM {table_ident};"
+        );
+    }
+
+    let _ = writeln!(out, "DROP TABLE {table_ident};");
+    let _ = writeln!(out, "ALTER TABLE {temp_ident} RENAME TO {table_ident};");
+
+    for index in &to.indexes {
+        emit_index(out, &to.name, index);
+    }
+
+    out.push_str("COMMIT;\n");
+    out.push_str("PRAGMA foreign_keys=ON;\n");
+}
