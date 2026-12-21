@@ -212,16 +212,25 @@ fn all_pk_table_emits_do_nothing_upsert_and_pkless_table_omits_upsert() {
 }
 
 fn find_tsc() -> Option<PathBuf> {
-    let gh_profile_tsc = PathBuf::from("/Users/james/git/gh-profile/node_modules/.bin/tsc");
-    if gh_profile_tsc.exists() {
-        return Some(gh_profile_tsc);
+    if let Some(env_tsc) = std::env::var_os("TSC_BIN").map(PathBuf::from) {
+        if env_tsc.exists() {
+            return Some(env_tsc);
+        }
     }
-    Command::new("which")
+    if let Some(path_tsc) = Command::new("which")
         .arg("tsc")
         .output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+    {
+        return Some(path_tsc);
+    }
+    let sibling_tsc = PathBuf::from("../gh-profile/node_modules/.bin/tsc");
+    if sibling_tsc.exists() {
+        return Some(sibling_tsc);
+    }
+    None
 }
 
 #[test]

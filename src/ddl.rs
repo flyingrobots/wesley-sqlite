@@ -22,8 +22,18 @@ pub fn emit(schema: &Schema) -> String {
     out
 }
 
-fn emit_table(out: &mut String, table: &Table) {
-    let _ = writeln!(out, "CREATE TABLE IF NOT EXISTS {} (", ident(&table.name));
+pub(crate) fn emit_table(out: &mut String, table: &Table) {
+    emit_table_with_name(out, &table.name, table, true);
+}
+
+pub(crate) fn emit_table_with_name(
+    out: &mut String,
+    table_name: &str,
+    table: &Table,
+    if_not_exists: bool,
+) {
+    let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    let _ = writeln!(out, "CREATE TABLE {ine}{} (", ident(table_name));
     let has_pk = !table.primary_key.is_empty();
     let total_items = table.columns.len() + usize::from(has_pk);
 
@@ -45,17 +55,22 @@ fn emit_table(out: &mut String, table: &Table) {
 }
 
 fn emit_column(out: &mut String, col: &Column, comma: &str) {
-    let _ = write!(out, "  {} {}", ident(&col.name), col.sqlite_type.as_sql());
+    out.push_str("  ");
+    emit_column_def(out, col);
+    let _ = writeln!(out, "{comma}");
+}
+
+pub(crate) fn emit_column_def(out: &mut String, col: &Column) {
+    let _ = write!(out, "{} {}", ident(&col.name), col.sqlite_type.as_sql());
     if !col.nullable {
         out.push_str(" NOT NULL");
     }
     if let Some(default) = &col.default {
         let _ = write!(out, " DEFAULT {default}");
     }
-    let _ = writeln!(out, "{comma}");
 }
 
-fn emit_index(out: &mut String, table_name: &str, index: &Index) {
+pub(crate) fn emit_index(out: &mut String, table_name: &str, index: &Index) {
     let unique = if index.unique { "UNIQUE " } else { "" };
     let cols: Vec<String> = index.columns.iter().map(|c| ident(c)).collect();
     let _ = writeln!(

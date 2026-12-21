@@ -4,6 +4,7 @@
 
 pub mod ddl;
 pub mod ir;
+pub mod migrate;
 pub mod ts;
 
 /// Errors returned while reading Wesley IR or emitting SQLite DDL.
@@ -52,4 +53,11 @@ pub fn emit_typescript(ir_json: &str) -> Result<String, Error> {
 pub fn emit_bindings(ir_json: &str) -> Result<String, Error> {
     let schema = ir::parse_ir_str(ir_json)?;
     Ok(ts::emit_bindings(&schema))
+}
+
+/// Convenience helper: diff two Wesley IR `1.0.0` JSON snapshots and emit forward SQLite migration SQL.
+pub fn emit_migration(from_ir_json: &str, to_ir_json: &str) -> Result<String, Error> {
+    let from = ir::parse_ir_str(from_ir_json)?;
+    let to = ir::parse_ir_str(to_ir_json)?;
+    Ok(migrate::emit(&from, &to))
 }

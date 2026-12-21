@@ -21,6 +21,12 @@ wesley-sqlite typescript --ir db.ir.json --out src/gen/db/db.types.ts
 wesley-sqlite bindings   --ir db.ir.json --out src/gen/db/db.bindings.ts
 ```
 
+Emit a forward migration between two IR snapshots:
+
+```sh
+wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --out migrations/0002.sql
+```
+
 ## GraphQL SDL Directives
 
 `wesley-sqlite` recognizes both lowered `wes_*` directive names emitted by `wesley-core` and unprefixed directive names in raw IR JSON:
