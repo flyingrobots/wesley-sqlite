@@ -50,7 +50,7 @@ const ABORT: &str = "CREATE TRIGGER deny_history BEFORE INSERT ON _wesley_migrat
 BEGIN SELECT RAISE(ABORT, 'history blocked'); END;";
 
 fn fixture(fault: &str) -> (TempDir, Connection) {
-    let tmp = TempDir::new("atomic");
+    let tmp = TempDir::new(&format!("atomic_{:?}", std::thread::current().id()));
     let mut conn = Connection::open(tmp.path().join("app.db")).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     apply_migrations_to_connection(&mut conn, tmp.path()).unwrap();
@@ -169,4 +169,36 @@ fn explicit_transaction_includes_history() {
     let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
     assert!(err.to_string().contains("history blocked"), "{err}");
     assert_rolled_back(&conn);
+}
+
+const IGNORE_HISTORY: &str = "CREATE TRIGGER ignore_history BEFORE INSERT ON _wesley_migrations
+BEGIN SELECT RAISE(IGNORE); END;";
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn rust_requires_a_recorded_row() {
+    let (tmp, mut conn) = fixture(IGNORE_HISTORY);
+    let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
+    assert!(err.to_string().contains("not recorded"), "{err}");
+    assert_rolled_back(&conn);
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn bun_requires_a_recorded_row() {
+    bun_failure(IGNORE_HISTORY, "not recorded");
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn commented_transaction_preserves_trigger_and_literal() {
+    let (tmp, mut conn) = fixture("");
+    let sql = "-- import\nBEGIN IMMEDIATE;\nCREATE TRIGGER audit AFTER INSERT ON b BEGIN
+    UPDATE a SET v=';COMMIT;'; END; INSERT INTO b VALUES ('3'); /* done */ COMMIT;";
+    std::fs::write(tmp.path().join("01.sql"), sql).unwrap();
+    apply_migrations_to_connection(&mut conn, tmp.path()).unwrap();
+    let value: String = conn
+        .query_row("SELECT v FROM a", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, ";COMMIT;");
 }
