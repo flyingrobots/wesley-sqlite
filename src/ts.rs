@@ -82,6 +82,7 @@ pub fn emit_bindings_with_migrations(schema: &Schema, migrations: &[MigrationFil
     emit_migrations_const(&mut out, migrations);
     out.push('\n');
     emit_apply_migrations_fn(&mut out);
+    emit_transaction_plans(&mut out, migrations);
 
     for table in &schema.tables {
         out.push('\n');
@@ -146,44 +147,62 @@ fn emit_apply_migrations_fn(out: &mut String) {
       continue;
     }
     const appliedAt = Math.floor(Date.now() / 1000);
-    const hasExplicitTx =
-      /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE|TRANSACTION))?\s*;/im.test(
-        migration.sql
-      );
-    if (hasExplicitTx) {
+    const plan = transactionPlan(migration);
+    const restore = plan.rebuild &&
+      db.query("SELECT 1 FROM pragma_foreign_keys WHERE foreign_keys = 1").all().length > 0;
+    if (restore) db.exec("PRAGMA foreign_keys=OFF;");
+    try {
+      db.exec(plan.begin);
       try {
-        db.exec(migration.sql);
-      } catch (err) {
-        try {
-          db.exec("ROLLBACK;");
-        } catch {
-          // Not in an active transaction.
-        }
-        throw err;
-      }
-      db.query(
-        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?, ?, ?)"
-      ).run(migration.name, migration.sha256, appliedAt);
-    } else {
-      db.exec("BEGIN;");
-      try {
-        db.exec(migration.sql);
+        db.exec(plan.sql);
         db.query(
           "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?, ?, ?)"
         ).run(migration.name, migration.sha256, appliedAt);
+        const recorded = db.query(
+          "SELECT 1 FROM _wesley_migrations WHERE name = ? AND sha256 = ?"
+        ).all(migration.name, migration.sha256);
+        if (recorded.length !== 1) {
+          throw new Error(`Migration ${migration.name} was not recorded`);
+        }
         db.exec("COMMIT;");
-      } catch (err) {
+      } catch (error) {
         try {
           db.exec("ROLLBACK;");
         } catch {
-          // Ignore rollback failure.
+          // SQLite can roll back the transaction itself.
         }
-        throw err;
+        throw error;
       }
+    } finally {
+      if (restore) db.exec("PRAGMA foreign_keys=ON;");
     }
   }
 }
 "#,
+    );
+}
+
+// Keep MIGRATIONS.sql byte-for-byte intact for callers and checksum verification.
+fn emit_transaction_plans(out: &mut String, migrations: &[MigrationFile]) {
+    out.push_str(
+        "\nfunction transactionPlan(migration: Migration) {\n  switch (migration.name) {\n",
+    );
+    for file in migrations {
+        let plan = crate::transaction::Plan::new(&file.sql);
+        if plan.sql == file.sql {
+            continue;
+        }
+        let begin = match plan.behavior {
+            rusqlite::TransactionBehavior::Immediate => "BEGIN IMMEDIATE;",
+            rusqlite::TransactionBehavior::Exclusive => "BEGIN EXCLUSIVE;",
+            _ => "BEGIN;",
+        };
+        let name = serde_json::json!(file.name);
+        let body = serde_json::json!({"begin": begin, "sql": plan.sql, "rebuild": plan.rebuild});
+        let _ = writeln!(out, "    case {name}: return {body};");
+    }
+    out.push_str(
+        "    default: return { begin: \"BEGIN;\", sql: migration.sql, rebuild: false };\n  }\n}\n",
     );
 }
 

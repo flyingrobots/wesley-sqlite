@@ -21,6 +21,7 @@ use crate::Error;
 /// column or tightens nullability without a default for existing rows.
 pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
     let mut out = String::new();
+    let mut rebuild = false;
 
     let from_tables: HashMap<&str, &Table> =
         from.tables.iter().map(|t| (t.name.as_str(), t)).collect();
@@ -48,6 +49,7 @@ pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
                 }
                 let backfills = required_backfills(from_table, to_table)?;
                 if needs_rebuild(from_table, to_table) {
+                    rebuild = true;
                     emit_12_step_rebuild(&mut out, from_table, to_table, &backfills);
                 } else {
                     emit_additive_diff(&mut out, from_table, to_table);
@@ -56,6 +58,10 @@ pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
         }
     }
 
+    if rebuild {
+        out.insert_str(0, "PRAGMA foreign_keys=OFF;\nBEGIN;\n");
+        out.push_str("COMMIT;\nPRAGMA foreign_keys=ON;\n");
+    }
     Ok(out)
 }
 
@@ -152,8 +158,6 @@ fn emit_12_step_rebuild(
         })
         .unzip();
 
-    out.push_str("PRAGMA foreign_keys=OFF;\n");
-    out.push_str("BEGIN;\n");
     emit_table_with_name(out, &temp_name, to, false);
 
     if !common_cols.is_empty() {
@@ -171,9 +175,6 @@ fn emit_12_step_rebuild(
     for index in &to.indexes {
         emit_index(out, &to.name, index);
     }
-
-    out.push_str("COMMIT;\n");
-    out.push_str("PRAGMA foreign_keys=ON;\n");
 }
 
 /// Write `sql` as the next numbered `NNNN_<slug>.sql` migration in `migrations_dir`.

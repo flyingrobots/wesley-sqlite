@@ -120,44 +120,6 @@ fn load_applied_checksums(conn: &Connection) -> Result<HashMap<String, String>, 
     Ok(map)
 }
 
-fn execute_migration(
-    conn: &mut Connection,
-    file: &MigrationFile,
-    applied_at: i64,
-) -> Result<(), Error> {
-    if contains_explicit_transaction(&file.sql) {
-        if let Err(err) = conn.execute_batch(&file.sql) {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK;");
-            }
-            return Err(err.into());
-        }
-        conn.execute(
-            "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?1, ?2, ?3)",
-            params![file.name, file.sha256, applied_at],
-        )?;
-        return Ok(());
-    }
-
-    let tx = conn.transaction()?;
-    tx.execute_batch(&file.sql)?;
-    tx.execute(
-        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?1, ?2, ?3)",
-        params![file.name, file.sha256, applied_at],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn contains_explicit_transaction(sql: &str) -> bool {
-    sql.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.eq_ignore_ascii_case("BEGIN;")
-            || trimmed.eq_ignore_ascii_case("BEGIN TRANSACTION;")
-            || trimmed.eq_ignore_ascii_case("BEGIN IMMEDIATE;")
-    })
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
@@ -172,4 +134,46 @@ fn unix_epoch_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn execute_migration(
+    conn: &mut Connection,
+    file: &MigrationFile,
+    applied_at: i64,
+) -> Result<(), Error> {
+    let plan = crate::transaction::Plan::new(&file.sql);
+    let restore =
+        plan.rebuild && conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))?;
+    if restore {
+        conn.pragma_update(None, "foreign_keys", false)?;
+    }
+    let result = apply_and_record(conn, file, applied_at, plan);
+    if restore {
+        conn.pragma_update(None, "foreign_keys", true)?;
+    }
+    result
+}
+
+fn apply_and_record(
+    conn: &mut Connection,
+    file: &MigrationFile,
+    applied_at: i64,
+    plan: crate::transaction::Plan,
+) -> Result<(), Error> {
+    let tx = conn.transaction_with_behavior(plan.behavior)?;
+    tx.execute_batch(&plan.sql)?;
+    tx.execute(
+        "INSERT INTO _wesley_migrations (name, sha256, applied_at) VALUES (?1, ?2, ?3)",
+        params![file.name, file.sha256, applied_at],
+    )?;
+    let recorded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM _wesley_migrations WHERE name = ?1 AND sha256 = ?2)",
+        params![file.name, file.sha256],
+        |row| row.get(0),
+    )?;
+    if !recorded {
+        return Err(Error::MigrationNotRecorded(file.name.clone()));
+    }
+    tx.commit()?;
+    Ok(())
 }

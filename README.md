@@ -34,6 +34,10 @@ Apply pending `.sql` migrations to a SQLite database (tracking `(name, sha256, a
 wesley-sqlite apply --db app.db --migrations migrations/
 ```
 
+The Rust CLI and generated Bun `applyMigrations` commit each generated migration file and its history row together. If a rebuild or the history insert fails, the file rolls back and earlier files stay applied. Fix the cause and rerun the migration.
+
+Generated SQL wraps all changes in one transaction when any table needs rebuilding. The runners manage that transaction themselves, restore the connection's foreign key setting, and recognize older files with separate rebuild blocks. Checksums still cover the original file bytes. Regenerate Bun bindings to use the updated runner.
+
 ## Agent Skill
 
 An agent skill is included at [`skills/wesley-sqlite/SKILL.md`](skills/wesley-sqlite/SKILL.md) covering the full SDL → IR `1.0.0` → DDL / migrations / TypeScript bindings → `apply` workflow.

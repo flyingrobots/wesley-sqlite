@@ -32,7 +32,6 @@ fn rebuild() -> String {
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn mixed_rebuild_has_one_file_envelope() {
     let sql = rebuild();
     assert!(sql.starts_with("PRAGMA foreign_keys=OFF;\nBEGIN;\nDROP TABLE"));
@@ -70,7 +69,6 @@ fn assert_rolled_back(conn: &Connection) {
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn rust_rolls_back_late_rebuild_failure() {
     let (tmp, mut conn) = fixture("UPDATE b SET v='bad';");
     let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
@@ -79,7 +77,6 @@ fn rust_rolls_back_late_rebuild_failure() {
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn rust_rolls_back_history_failure() {
     let (tmp, mut conn) = fixture(ABORT);
     let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
@@ -105,9 +102,7 @@ fn bun_failure(fault: &str, expected: &str) {
         wesley_sqlite::emit_bindings_with_migrations(r#"{"version":"1.0.0","types":[]}"#, dir)
             .unwrap();
     std::fs::write(dir.join("bindings.ts"), bindings).unwrap();
-    let output = std::process::Command::new(bun).current_dir(dir)
-        .env("EXPECTED",expected)
-        .args(["-e", r#"import { Database } from "bun:sqlite";
+    let script = r#"import { Database } from "bun:sqlite";
 import { applyMigrations } from "./bindings.ts";
 const db = new Database("app.db");
 db.exec("PRAGMA foreign_keys=ON;");
@@ -115,29 +110,45 @@ let message = "";
 try { applyMigrations(db); } catch (error) { message = String(error); }
 if (!message.includes(process.env.EXPECTED)) throw Error("Unexpected result " + message);
 if (db.inTransaction || !db.query("PRAGMA foreign_keys").get().foreign_keys) throw Error("connection state leaked");
-db.close();"#]).output().unwrap();
+db.close();"#;
+    let output = std::process::Command::new(&bun)
+        .current_dir(dir)
+        .env("EXPECTED", expected)
+        .args(["-e", script])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_rolled_back(&conn);
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS deny_history;
+        DROP TRIGGER IF EXISTS ignore_history; UPDATE b SET v='2';",
+    )
+    .unwrap();
+    super::run_bun(&bun, dir);
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM _wesley_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(super::apply_migrations(&dir.join("app.db"), dir)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn bun_rolls_back_late_rebuild_failure() {
     bun_failure("UPDATE b SET v='bad';", "cannot store TEXT");
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn bun_rolls_back_history_failure() {
     bun_failure(ABORT, "history blocked");
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn legacy_rebuild_blocks_roll_back_together() {
     let (tmp, mut conn) = fixture(ABORT);
     let sql = "DROP TABLE obsolete;
@@ -158,7 +169,6 @@ PRAGMA foreign_keys=ON;";
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn explicit_transaction_includes_history() {
     let (tmp, mut conn) = fixture(ABORT);
     std::fs::write(
@@ -175,7 +185,6 @@ const IGNORE_HISTORY: &str = "CREATE TRIGGER ignore_history BEFORE INSERT ON _we
 BEGIN SELECT RAISE(IGNORE); END;";
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn rust_requires_a_recorded_row() {
     let (tmp, mut conn) = fixture(IGNORE_HISTORY);
     let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
@@ -184,13 +193,11 @@ fn rust_requires_a_recorded_row() {
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn bun_requires_a_recorded_row() {
     bun_failure(IGNORE_HISTORY, "not recorded");
 }
 
 #[test]
-#[ignore = "pending atomic migration fix"]
 fn commented_transaction_preserves_trigger_and_literal() {
     let (tmp, mut conn) = fixture("");
     let sql = "-- import\nBEGIN IMMEDIATE;\nCREATE TRIGGER audit AFTER INSERT ON b BEGIN
