@@ -1,0 +1,172 @@
+use super::{support, TempDir};
+use rusqlite::Connection;
+use wesley_sqlite::apply::apply_migrations_to_connection;
+use wesley_sqlite::ir::{Column, Schema, SqliteType, Table};
+
+fn schema(names: &[&str], sqlite_type: SqliteType) -> Schema {
+    Schema {
+        tables: names
+            .iter()
+            .map(|name| Table {
+                name: name.to_string(),
+                columns: vec![Column {
+                    name: "v".into(),
+                    sqlite_type,
+                    nullable: false,
+                    default: None,
+                }],
+                primary_key: vec![],
+                indexes: vec![],
+                strict: true,
+            })
+            .collect(),
+    }
+}
+
+fn rebuild() -> String {
+    wesley_sqlite::migrate::emit(
+        &schema(&["obsolete", "a", "b"], SqliteType::Text),
+        &schema(&["a", "b"], SqliteType::Integer),
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn mixed_rebuild_has_one_file_envelope() {
+    let sql = rebuild();
+    assert!(sql.starts_with("PRAGMA foreign_keys=OFF;\nBEGIN;\nDROP TABLE"));
+    assert!(sql.ends_with("COMMIT;\nPRAGMA foreign_keys=ON;\n"));
+    assert_eq!(sql.matches("BEGIN;").count(), 1);
+    assert_eq!(sql.matches("COMMIT;").count(), 1);
+}
+
+const SEED: &str = "CREATE TABLE obsolete(v TEXT NOT NULL) STRICT;
+CREATE TABLE a(v TEXT NOT NULL) STRICT;
+CREATE TABLE b(v TEXT NOT NULL) STRICT;
+INSERT INTO a VALUES ('001');
+INSERT INTO b VALUES ('2');";
+const ABORT: &str = "CREATE TRIGGER deny_history BEFORE INSERT ON _wesley_migrations
+BEGIN SELECT RAISE(ABORT, 'history blocked'); END;";
+
+fn fixture(fault: &str) -> (TempDir, Connection) {
+    let tmp = TempDir::new("atomic");
+    let mut conn = Connection::open(tmp.path().join("app.db")).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    apply_migrations_to_connection(&mut conn, tmp.path()).unwrap();
+    conn.execute_batch(SEED).unwrap();
+    conn.execute_batch(fault).unwrap();
+    std::fs::write(tmp.path().join("01.sql"), rebuild()).unwrap();
+    (tmp, conn)
+}
+
+fn assert_rolled_back(conn: &Connection) {
+    assert!(conn.is_autocommit());
+    let state: (String,i64,i64,i64) = conn.query_row(
+        "SELECT CAST(v AS TEXT), (SELECT count(*) FROM sqlite_schema WHERE name='obsolete'),
+        (SELECT count(*) FROM _wesley_migrations), (SELECT foreign_keys FROM pragma_foreign_keys) FROM a",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(state, ("001".into(), 1, 0, 1));
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn rust_rolls_back_late_rebuild_failure() {
+    let (tmp, mut conn) = fixture("UPDATE b SET v='bad';");
+    let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
+    assert!(err.to_string().contains("cannot store TEXT"), "{err}");
+    assert_rolled_back(&conn);
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn rust_rolls_back_history_failure() {
+    let (tmp, mut conn) = fixture(ABORT);
+    let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
+    assert!(err.to_string().contains("history blocked"), "{err}");
+    assert_rolled_back(&conn);
+    conn.execute_batch("DROP TRIGGER deny_history;").unwrap();
+    assert_eq!(
+        apply_migrations_to_connection(&mut conn, tmp.path()).unwrap(),
+        ["01.sql"]
+    );
+    assert!(apply_migrations_to_connection(&mut conn, tmp.path())
+        .unwrap()
+        .is_empty());
+}
+
+fn bun_failure(fault: &str, expected: &str) {
+    let Some(bun) = support::find_bun() else {
+        return;
+    };
+    let (tmp, conn) = fixture(fault);
+    let dir = tmp.path();
+    let bindings =
+        wesley_sqlite::emit_bindings_with_migrations(r#"{"version":"1.0.0","types":[]}"#, dir)
+            .unwrap();
+    std::fs::write(dir.join("bindings.ts"), bindings).unwrap();
+    let output = std::process::Command::new(bun).current_dir(dir)
+        .env("EXPECTED",expected)
+        .args(["-e", r#"import { Database } from "bun:sqlite";
+import { applyMigrations } from "./bindings.ts";
+const db = new Database("app.db");
+db.exec("PRAGMA foreign_keys=ON;");
+let message = "";
+try { applyMigrations(db); } catch (error) { message = String(error); }
+if (!message.includes(process.env.EXPECTED)) throw Error("Unexpected result " + message);
+if (db.inTransaction || !db.query("PRAGMA foreign_keys").get().foreign_keys) throw Error("connection state leaked");
+db.close();"#]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_rolled_back(&conn);
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn bun_rolls_back_late_rebuild_failure() {
+    bun_failure("UPDATE b SET v='bad';", "cannot store TEXT");
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn bun_rolls_back_history_failure() {
+    bun_failure(ABORT, "history blocked");
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn legacy_rebuild_blocks_roll_back_together() {
+    let (tmp, mut conn) = fixture(ABORT);
+    let sql = "DROP TABLE obsolete;
+PRAGMA foreign_keys=OFF;
+BEGIN;
+UPDATE a SET v='changed';
+COMMIT;
+PRAGMA foreign_keys=ON;
+PRAGMA foreign_keys=OFF;
+BEGIN;
+UPDATE b SET v='changed';
+COMMIT;
+PRAGMA foreign_keys=ON;";
+    std::fs::write(tmp.path().join("01.sql"), sql).unwrap();
+    let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
+    assert!(err.to_string().contains("history blocked"), "{err}");
+    assert_rolled_back(&conn);
+}
+
+#[test]
+#[ignore = "pending atomic migration fix"]
+fn explicit_transaction_includes_history() {
+    let (tmp, mut conn) = fixture(ABORT);
+    std::fs::write(
+        tmp.path().join("01.sql"),
+        "BEGIN IMMEDIATE;\nDROP TABLE obsolete;\nCOMMIT;",
+    )
+    .unwrap();
+    let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
+    assert!(err.to_string().contains("history blocked"), "{err}");
+    assert_rolled_back(&conn);
+}
