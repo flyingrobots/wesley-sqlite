@@ -17,25 +17,30 @@ impl Plan {
         };
         let mut open = false;
         let mut in_trigger = false;
-        let mut statements = statements(sql).peekable();
-        while let Some(statement) = statements.next() {
-            let text = skip_comments(statement).trim_end_matches(';').trim();
-            if in_trigger || creates_trigger(text) {
-                in_trigger = !text.eq_ignore_ascii_case("END");
-                plan.sql.push_str(statement);
-            } else if !open
-                && disables_foreign_keys(text)
-                && statements
-                    .next_if(|s| plan.begin(skip_comments(s).trim_end_matches(';').trim()))
-                    .is_some()
+        let mut foreign_keys_off = false;
+        for statement in statements(sql) {
+            let tokens = control_tokens(statement.trim_end_matches(';'));
+            let words: Vec<_> = tokens.iter().map(String::as_str).collect();
+            let words = words.as_slice();
+            if in_trigger
+                || matches!(
+                    words,
+                    ["CREATE", "TRIGGER", ..] | ["CREATE", "TEMP" | "TEMPORARY", "TRIGGER", ..]
+                )
             {
-                plan.rebuild = true;
+                in_trigger = words != ["END"];
+                plan.sql.push_str(statement);
+            } else if let Some(enabled) = foreign_key_setting(words).filter(|_| !open) {
+                foreign_keys_off = !enabled;
+            } else if !open && plan.begin(words) {
+                plan.rebuild |= foreign_keys_off;
                 open = true;
-            } else if plan.rebuild && text.eq_ignore_ascii_case("PRAGMA foreign_keys=ON") {
-                // Restore the caller's setting after the outer transaction.
-            } else if !open && plan.begin(text) {
-                open = true;
-            } else if open && ends_transaction(text) {
+            } else if open
+                && matches!(
+                    words,
+                    ["COMMIT" | "END"] | ["COMMIT" | "END", "TRANSACTION"]
+                )
+            {
                 open = false;
             } else {
                 plan.sql.push_str(statement);
@@ -44,84 +49,88 @@ impl Plan {
         // Leave malformed transaction pairs intact so SQLite rejects the nested BEGIN.
         if open {
             plan.sql = sql.to_owned();
+            plan.rebuild = false;
         }
         plan
     }
 
-    fn begin(&mut self, text: &str) -> bool {
-        let mut words = text.split_ascii_whitespace();
-        if !words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("BEGIN"))
-        {
-            return false;
-        }
-        let mode = words.next().unwrap_or_default().to_ascii_uppercase();
-        if words
-            .next()
-            .is_some_and(|word| !word.eq_ignore_ascii_case("TRANSACTION"))
-            || words.next().is_some()
-        {
-            return false;
-        }
-        match mode.as_str() {
+    fn begin(&mut self, words: &[&str]) -> bool {
+        let mode = match words {
+            ["BEGIN"] | ["BEGIN", "TRANSACTION"] => "DEFERRED",
+            ["BEGIN", mode] | ["BEGIN", mode, "TRANSACTION"] => *mode,
+            _ => return false,
+        };
+        match mode {
             "EXCLUSIVE" => self.behavior = TransactionBehavior::Exclusive,
             "IMMEDIATE" if !matches!(self.behavior, TransactionBehavior::Exclusive) => {
                 self.behavior = TransactionBehavior::Immediate
             }
-            "" | "TRANSACTION" | "DEFERRED" | "IMMEDIATE" => (),
+            "DEFERRED" | "IMMEDIATE" => (),
             _ => return false,
         }
         true
     }
 }
 
-fn disables_foreign_keys(text: &str) -> bool {
-    let Some((key, value)) = text.split_once('=') else {
-        return false;
+fn foreign_key_setting(words: &[&str]) -> Option<bool> {
+    let args = match words {
+        ["PRAGMA", key, rest @ ..] | ["PRAGMA", _, ".", key, rest @ ..]
+            if unquote(key) == "FOREIGN_KEYS" =>
+        {
+            rest
+        }
+        _ => return None,
     };
-    let mut words = key.split_ascii_whitespace();
-    words
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("PRAGMA"))
-        && words
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("foreign_keys"))
-        && words.next().is_none()
-        && ["OFF", "0", "FALSE", "NO"]
-            .iter()
-            .any(|v| value.trim().eq_ignore_ascii_case(v))
+    let (["=", value] | ["(", value, ")"]) = args else {
+        return None;
+    };
+    match unquote(value) {
+        "OFF" | "0" | "FALSE" | "NO" => Some(false),
+        "ON" | "1" | "TRUE" | "YES" => Some(true),
+        _ => None,
+    }
 }
 
-fn creates_trigger(text: &str) -> bool {
-    let mut words = text.split_ascii_whitespace();
-    if !words
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("CREATE"))
-    {
-        return false;
-    }
-    let mut kind = words.next().unwrap_or_default();
-    if kind.eq_ignore_ascii_case("TEMP") || kind.eq_ignore_ascii_case("TEMPORARY") {
-        kind = words.next().unwrap_or_default();
-    }
-    kind.eq_ignore_ascii_case("TRIGGER")
+fn unquote(token: &str) -> &str {
+    token.trim_matches(['\'', '"', '`', '[', ']'])
 }
 
-fn ends_transaction(text: &str) -> bool {
-    let mut words = text.split_ascii_whitespace();
-    words
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("COMMIT") || w.eq_ignore_ascii_case("END"))
-        && words
-            .next()
-            .is_none_or(|w| w.eq_ignore_ascii_case("TRANSACTION"))
-        && words.next().is_none()
+// Control statements need at most seven tokens. Keep one extra to reject
+// longer statements without copying entire SQL bodies or large literals.
+fn control_tokens(mut sql: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    while tokens.len() < 8 {
+        sql = skip_comments(sql);
+        let Some(first) = sql.chars().next() else {
+            break;
+        };
+        let len = match first {
+            '\'' | '"' | '`' | '[' => {
+                let close = if first == '[' { ']' } else { first };
+                let Some(end) = sql[1..].find(close) else {
+                    break;
+                };
+                end + 2
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => sql
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(sql.len()),
+            _ => first.len_utf8(),
+        };
+        let (word, tail) = sql.split_at(len);
+        tokens.push(if word.len() > 32 {
+            String::new()
+        } else {
+            word.to_ascii_uppercase()
+        });
+        sql = tail;
+    }
+    tokens
 }
 
 fn skip_comments(mut sql: &str) -> &str {
     loop {
-        sql = sql.trim_start();
+        sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
         if let Some(comment) = sql.strip_prefix("--") {
             sql = comment.split_once('\n').map_or("", |(_, tail)| tail);
         } else if let Some(comment) = sql.strip_prefix("/*") {

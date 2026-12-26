@@ -261,7 +261,6 @@ fn transaction_end_preserves_trigger_end() {
 }
 
 #[test]
-#[ignore = "pending SQL token handling"]
 fn pragma_spellings_preserve_referencing_rows() {
     for pragma in [
         "foreign_keys(OFF)",
@@ -288,7 +287,6 @@ fn pragma_spellings_preserve_referencing_rows() {
 }
 
 #[test]
-#[ignore = "pending SQL token handling"]
 fn comments_between_control_tokens_preserve_atomicity() {
     for sql in [
         "BEGIN; DROP TABLE obsolete; COMMIT /* end */;",
