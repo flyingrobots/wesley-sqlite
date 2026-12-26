@@ -331,7 +331,6 @@ fn role_schema(role: Option<(bool, Value)>) -> String {
 }
 
 #[test]
-#[ignore = "pending migration backfill fix"]
 fn required_addition_needs_a_default() {
     let to = role_schema(Some((false, json!({}))));
     let err = emit_migration(&role_schema(None), &to).unwrap_err();
@@ -340,7 +339,6 @@ fn required_addition_needs_a_default() {
 }
 
 #[test]
-#[ignore = "pending migration backfill fix"]
 fn required_tightening_needs_a_default() {
     let from = role_schema(Some((true, json!({}))));
     let to = role_schema(Some((false, json!({}))));
@@ -348,7 +346,6 @@ fn required_tightening_needs_a_default() {
 }
 
 #[test]
-#[ignore = "pending migration backfill fix"]
 fn required_tightening_backfills_only_nulls() {
     let from = role_schema(Some((true, json!({}))));
     let to = role_schema(Some((false, json!({"wes_default":{"expr":"'member'"}}))));

@@ -12,6 +12,14 @@ pub mod ts;
 /// Errors returned while reading Wesley IR or emitting SQLite DDL.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Existing rows need a value for a newly required column.
+    #[error("cannot make `{table}.{column}` NOT NULL without a backfill. Provide a non-null @default or keep the column nullable")]
+    MissingBackfill {
+        /// Destination table.
+        table: String,
+        /// Newly required column.
+        column: String,
+    },
     /// The IR version is not `1.0.0`.
     #[error("unsupported Wesley IR version: expected 1.0.0, got {0}")]
     UnsupportedIrVersion(String),
@@ -88,7 +96,7 @@ pub fn emit_bindings_with_migrations(
 pub fn emit_migration(from_ir_json: &str, to_ir_json: &str) -> Result<String, Error> {
     let from = ir::parse_ir_str(from_ir_json)?;
     let to = ir::parse_ir_str(to_ir_json)?;
-    Ok(migrate::emit(&from, &to))
+    migrate::emit(&from, &to)
 }
 
 /// Convenience helper: verify that applying all migrations in `migrations_dir` produces the exact
