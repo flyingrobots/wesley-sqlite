@@ -152,3 +152,20 @@ fn new_integer_primary_key_is_generated_for_each_row() {
         .unwrap();
     assert_eq!(count, 2);
 }
+
+#[test]
+#[ignore = "pending default semantics fix"]
+fn compound_boolean_defaults_ignore_source_names() {
+    compare_default(
+        "false",
+        "(CASE WHEN FALSE THEN 1 ELSE 2 END)",
+        SqliteType::Integer,
+        "1",
+    );
+}
+
+#[test]
+#[ignore = "pending default semantics fix"]
+fn bare_text_defaults_ignore_source_names() {
+    compare_default("guest", "guest", SqliteType::Text, "'admin'");
+}
