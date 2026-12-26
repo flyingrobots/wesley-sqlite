@@ -281,3 +281,57 @@ fn rejects_unknown_column_in_pk_or_index() {
     let err = emit_ddl(&ir.to_string()).expect_err("must reject unknown PK column");
     assert!(matches!(err, Error::UnknownColumn { .. }));
 }
+
+#[test]
+fn quotes_sqlite_reserved_keywords_and_keeps_normal_idents_unquoted() {
+    let ir = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Order",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "order" },
+                    "wes_pk": { "columns": ["key", "group"] },
+                    "wes_index": [
+                        { "name": "index", "columns": ["group", "default"], "unique": false }
+                    ]
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "group", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "default", "type": { "base": "Int", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "normal_col", "type": { "base": "String", "nullable": true, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+
+    let sql = emit_ddl(&ir.to_string()).expect("emit keyword DDL");
+    assert!(
+        sql.contains("CREATE TABLE IF NOT EXISTS \"order\" ("),
+        "got:\n{sql}"
+    );
+    assert!(sql.contains("  \"key\" TEXT NOT NULL,"), "got:\n{sql}");
+    assert!(sql.contains("  \"group\" TEXT NOT NULL,"), "got:\n{sql}");
+    assert!(
+        sql.contains("  \"default\" INTEGER NOT NULL,"),
+        "got:\n{sql}"
+    );
+    assert!(
+        sql.contains("  normal_col TEXT"),
+        "normal snake_case must stay unquoted:\n{sql}"
+    );
+    assert!(
+        sql.contains("  PRIMARY KEY (\"key\", \"group\")"),
+        "got:\n{sql}"
+    );
+    assert!(
+        sql.contains("CREATE INDEX IF NOT EXISTS \"index\" ON \"order\" (\"group\", \"default\");"),
+        "got:\n{sql}"
+    );
+
+    let conn = Connection::open_in_memory().expect("open sqlite");
+    conn.execute_batch(&sql)
+        .expect("execute keyword DDL in sqlite");
+}

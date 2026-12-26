@@ -47,7 +47,7 @@ fn cli_reads_stdin_and_emits_strict_ddl() {
     let stdout = String::from_utf8(output.stdout).expect("utf8");
     assert_eq!(
         stdout,
-        "CREATE TABLE IF NOT EXISTS meta (\n  key TEXT NOT NULL,\n  value TEXT NOT NULL,\n  PRIMARY KEY (key)\n) STRICT;\n"
+        "CREATE TABLE IF NOT EXISTS meta (\n  \"key\" TEXT NOT NULL,\n  value TEXT NOT NULL,\n  PRIMARY KEY (\"key\")\n) STRICT;\n"
     );
 }
 

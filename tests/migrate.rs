@@ -317,3 +317,98 @@ fn column_type_nullability_and_drop_emit_12_step_rebuild_and_preserve_data() {
         table_schema_snapshot(&fresh, "users")
     );
 }
+
+#[test]
+fn rebuild_migration_and_parity_handle_sqlite_keyword_identifiers() {
+    let from_ir = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Order",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "order" },
+                    "wes_pk": { "columns": ["key"] }
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "group", "type": { "base": "String", "nullable": true, "isList": false }, "directives": {} },
+                    { "name": "default", "type": { "base": "Int", "nullable": false, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+    let to_ir = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Order",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "order" },
+                    "wes_pk": { "columns": ["key", "group"] },
+                    "wes_index": [
+                        { "name": "index", "columns": ["default"], "unique": false }
+                    ]
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "group", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "default", "type": { "base": "Int", "nullable": false, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+
+    let init_sql = emit_ddl(&from_ir.to_string()).expect("init ddl");
+    let mig_sql = emit_migration(&from_ir.to_string(), &to_ir.to_string()).expect("migration sql");
+    assert!(
+        mig_sql.contains("CREATE TABLE _order_new ("),
+        "got:\n{mig_sql}"
+    );
+    assert!(
+        mig_sql.contains("INSERT INTO _order_new (\"key\", \"group\", \"default\")"),
+        "got:\n{mig_sql}"
+    );
+    assert!(mig_sql.contains("DROP TABLE \"order\";"), "got:\n{mig_sql}");
+    assert!(
+        mig_sql.contains("ALTER TABLE _order_new RENAME TO \"order\";"),
+        "got:\n{mig_sql}"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "wesley_sqlite_kw_mig_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("0001_init.sql"), &init_sql).expect("write 0001");
+    std::fs::write(dir.join("0002_rebuild.sql"), &mig_sql).expect("write 0002");
+
+    // Execute directly against a DB with existing row to verify data preservation.
+    let conn = Connection::open_in_memory().expect("open sqlite");
+    conn.execute_batch(&init_sql).expect("apply init");
+    conn.execute(
+        "INSERT INTO \"order\" (\"key\", \"group\", \"default\") VALUES ('k1', 'g1', 7)",
+        [],
+    )
+    .expect("seed row");
+    conn.execute_batch(&mig_sql)
+        .expect("apply rebuild migration");
+    let val: i64 = conn
+        .query_row(
+            "SELECT \"default\" FROM \"order\" WHERE \"key\" = 'k1' AND \"group\" = 'g1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query rebuilt row");
+    assert_eq!(val, 7);
+
+    let report = wesley_sqlite::check_parity(&to_ir.to_string(), &dir).expect("check parity");
+    assert!(report.is_match(), "parity diffs: {:?}", report.diffs);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -464,3 +464,111 @@ if (!threw) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn keyword_table_and_columns_execute_upsert_and_insert_or_ignore() {
+    let ir = json!({
+        "version": "1.0.0",
+        "types": [
+            {
+                "name": "Order",
+                "kind": "OBJECT",
+                "directives": {
+                    "wes_table": { "name": "order" },
+                    "wes_pk": { "columns": ["key", "group"] }
+                },
+                "fields": [
+                    { "name": "key", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "group", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "default", "type": { "base": "Int", "nullable": false, "isList": false }, "directives": {} },
+                    { "name": "index", "type": { "base": "String", "nullable": false, "isList": false }, "directives": {} }
+                ]
+            }
+        ]
+    });
+
+    let ddl = wesley_sqlite::emit_ddl(&ir.to_string()).expect("emit ddl");
+    let types_ts = emit_typescript(&ir.to_string()).expect("emit types");
+    let bindings_ts = emit_bindings(&ir.to_string()).expect("emit bindings");
+
+    assert!(
+        bindings_ts
+            .contains(r#"INSERT INTO \"order\" (\"key\", \"group\", \"default\", \"index\")"#),
+        "got:\n{bindings_ts}"
+    );
+    assert!(
+        bindings_ts.contains(r#"ON CONFLICT (\"key\", \"group\") DO UPDATE SET"#),
+        "got:\n{bindings_ts}"
+    );
+    assert!(
+        bindings_ts.contains(r#"\"default\" = excluded.\"default\""#),
+        "got:\n{bindings_ts}"
+    );
+    assert!(
+        bindings_ts.contains(r#"\"index\" = excluded.\"index\""#),
+        "got:\n{bindings_ts}"
+    );
+    assert!(
+        bindings_ts.contains(r#"INSERT OR IGNORE INTO \"order\""#),
+        "got:\n{bindings_ts}"
+    );
+
+    if let Some(bun) = find_bun() {
+        let dir = std::env::temp_dir().join(format!(
+            "wesley_sqlite_kw_ts_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("db.types.ts"), types_ts).expect("write db.types.ts");
+        std::fs::write(dir.join("db.bindings.ts"), bindings_ts).expect("write db.bindings.ts");
+        std::fs::write(
+            dir.join("run.ts"),
+            format!(
+                r#"import {{ Database }} from "bun:sqlite";
+import {{ insertOrIgnoreOrder, upsertOrder }} from "./db.bindings";
+
+const db = new Database(":memory:", {{ strict: true }});
+db.exec({ddl_json});
+
+upsertOrder(db, {{ key: "k1", group: "g1", default: 1, index: "idx-a" }});
+upsertOrder(db, {{ key: "k1", group: "g1", default: 2, index: "idx-b" }});
+insertOrIgnoreOrder(db, {{ key: "k1", group: "g1", default: 99, index: "ignored" }});
+insertOrIgnoreOrder(db, {{ key: "k2", group: "g2", default: 3, index: "idx-c" }});
+
+const rows = db.query('SELECT "key", "group", "default", "index" FROM "order" ORDER BY "key"').all() as {{
+  key: string;
+  group: string;
+  default: number;
+  index: string;
+}}[];
+if (rows.length !== 2) throw new Error(`expected 2 rows, got ${{rows.length}}`);
+if (rows[0].default !== 2 || rows[0].index !== "idx-b") {{
+  throw new Error(`unexpected row 0: ${{JSON.stringify(rows[0])}}`);
+}}
+if (rows[1].default !== 3 || rows[1].index !== "idx-c") {{
+  throw new Error(`unexpected row 1: ${{JSON.stringify(rows[1])}}`);
+}}
+"#,
+                ddl_json = serde_json::to_string(&ddl).expect("json ddl")
+            ),
+        )
+        .expect("write run.ts");
+
+        let out = Command::new(&bun)
+            .current_dir(&dir)
+            .arg("run.ts")
+            .output()
+            .expect("run bun");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "bun keyword binding verification failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
