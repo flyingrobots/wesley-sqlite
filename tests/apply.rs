@@ -163,7 +163,6 @@ fn assert_epoch_seconds(dir: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "pending shared timestamp contract"]
 fn bun_extends_rust_migration_history() {
     let tmp = TempDir::new("rust_first");
     let dir = tmp.path();
@@ -175,7 +174,6 @@ fn bun_extends_rust_migration_history() {
 }
 
 #[test]
-#[ignore = "pending shared timestamp contract"]
 fn rust_extends_bun_migration_history() {
     let tmp = TempDir::new("bun_first");
     let dir = tmp.path();

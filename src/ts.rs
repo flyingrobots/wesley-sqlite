@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use crate::apply::MigrationFile;
+use crate::apply::{MigrationFile, CREATE_MIGRATIONS_TABLE_SQL};
 use crate::ddl::ident as sql_ident;
 use crate::ir::{Column, Schema, SqliteType, Table};
 use crate::Error;
@@ -121,9 +121,11 @@ fn emit_apply_migrations_fn(out: &mut String) {
   if (MIGRATIONS.length === 0) {
     return;
   }
-  db.exec(
-    "CREATE TABLE IF NOT EXISTS _wesley_migrations (name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (name)) STRICT;"
-  );
+  db.exec(`"#,
+    );
+    out.push_str(CREATE_MIGRATIONS_TABLE_SQL);
+    out.push_str(
+        r#"`);
   const rows = db
     .query("SELECT name, sha256 FROM _wesley_migrations")
     .all() as Array<{ name: string; sha256: string }>;
@@ -143,7 +145,7 @@ fn emit_apply_migrations_fn(out: &mut String) {
     if (applied.has(migration.name)) {
       continue;
     }
-    const appliedAt = new Date().toISOString();
+    const appliedAt = Math.floor(Date.now() / 1000);
     const hasExplicitTx =
       /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE|TRANSACTION))?\s*;/im.test(
         migration.sql
