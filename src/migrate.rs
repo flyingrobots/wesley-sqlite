@@ -15,7 +15,11 @@ use crate::Error;
 /// Emit forward SQLite migration SQL transforming `from` into `to`.
 ///
 /// Returns an empty string when `from` and `to` represent the same schema.
-pub fn emit(from: &Schema, to: &Schema) -> String {
+///
+/// # Errors
+/// Returns [`Error::MissingBackfill`] if an existing table gains a required
+/// column or tightens nullability without a default for existing rows.
+pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
     let mut out = String::new();
 
     let from_tables: HashMap<&str, &Table> =
@@ -42,20 +46,46 @@ pub fn emit(from: &Schema, to: &Schema) -> String {
                 if from_table == &to_table {
                     continue;
                 }
-                emit_table_diff(&mut out, from_table, to_table);
+                let backfills = required_backfills(from_table, to_table)?;
+                if needs_rebuild(from_table, to_table) {
+                    emit_12_step_rebuild(&mut out, from_table, to_table, &backfills);
+                } else {
+                    emit_additive_diff(&mut out, from_table, to_table);
+                }
             }
         }
     }
 
-    out
+    Ok(out)
 }
 
-fn emit_table_diff(out: &mut String, from: &Table, to: &Table) {
-    if needs_rebuild(from, to) {
-        emit_12_step_rebuild(out, from, to);
-        return;
+fn required_backfills<'a>(from: &Table, to: &'a Table) -> Result<HashMap<&'a str, &'a str>, Error> {
+    let required: HashSet<_> = from
+        .columns
+        .iter()
+        .filter(|c| !c.nullable)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut backfills = HashMap::new();
+    for col in &to.columns {
+        if col.nullable || required.contains(col.name.as_str()) {
+            continue;
+        }
+        let default = col
+            .default
+            .as_deref()
+            .map(str::trim)
+            .filter(|expr| !expr.is_empty() && !expr.eq_ignore_ascii_case("null"))
+            .ok_or_else(|| Error::MissingBackfill {
+                table: to.name.clone(),
+                column: col.name.clone(),
+            })?;
+        backfills.insert(col.name.as_str(), default);
     }
+    Ok(backfills)
+}
 
+fn emit_additive_diff(out: &mut String, from: &Table, to: &Table) {
     // Additive columns (appended at the end).
     let tbl = ident(&to.name);
     for col in &to.columns[from.columns.len()..] {
@@ -94,27 +124,33 @@ fn needs_rebuild(from: &Table, to: &Table) -> bool {
         return true;
     }
     // Existing columns must match in order and definition for ADD COLUMN to suffice.
-    if to.columns[..from.columns.len()] != from.columns[..] {
-        return true;
-    }
-    // SQLite ADD COLUMN cannot add a NOT NULL column without a DEFAULT.
-    to.columns[from.columns.len()..]
-        .iter()
-        .any(|c| !c.nullable && c.default.is_none())
+    !to.columns.starts_with(&from.columns)
 }
 
-fn emit_12_step_rebuild(out: &mut String, from: &Table, to: &Table) {
+fn emit_12_step_rebuild(
+    out: &mut String,
+    from: &Table,
+    to: &Table,
+    backfills: &HashMap<&str, &str>,
+) {
     let temp_name = format!("_{}_new", to.name);
     let temp_ident = ident(&temp_name);
     let table_ident = ident(&to.name);
 
     let from_col_names: HashSet<&str> = from.columns.iter().map(|c| c.name.as_str()).collect();
-    let common_cols: Vec<String> = to
+    let (common_cols, expressions): (Vec<_>, Vec<_>) = to
         .columns
         .iter()
         .filter(|c| from_col_names.contains(c.name.as_str()))
-        .map(|c| ident(&c.name))
-        .collect();
+        .map(|c| {
+            let name = ident(&c.name);
+            let expr = match backfills.get(c.name.as_str()) {
+                Some(default) => format!("COALESCE({name}, {default})"),
+                None => name.clone(),
+            };
+            (name, expr)
+        })
+        .unzip();
 
     out.push_str("PRAGMA foreign_keys=OFF;\n");
     out.push_str("BEGIN;\n");
@@ -122,9 +158,10 @@ fn emit_12_step_rebuild(out: &mut String, from: &Table, to: &Table) {
 
     if !common_cols.is_empty() {
         let col_list = common_cols.join(", ");
+        let select_list = expressions.join(", ");
         let _ = writeln!(
             out,
-            "INSERT INTO {temp_ident} ({col_list}) SELECT {col_list} FROM {table_ident};"
+            "INSERT INTO {temp_ident} ({col_list}) SELECT {select_list} FROM {table_ident};"
         );
     }
 

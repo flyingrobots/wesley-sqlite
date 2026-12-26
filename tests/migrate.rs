@@ -317,3 +317,50 @@ fn column_type_nullability_and_drop_emit_12_step_rebuild_and_preserve_data() {
         table_schema_snapshot(&fresh, "users")
     );
 }
+
+fn role_schema(role: Option<(bool, Value)>) -> String {
+    let mut fields = vec![json!({
+        "name":"id", "type":{"base":"Int","nullable":false,"isList":false}, "directives":{}
+    })];
+    if let Some((nullable, directives)) = role {
+        fields.push(json!({
+            "name":"role", "type":{"base":"String","nullable":nullable,"isList":false}, "directives":directives
+        }));
+    }
+    base_user_ir(json!(fields), json!({"columns":["id"]}), Value::Null).to_string()
+}
+
+#[test]
+fn required_addition_needs_a_default() {
+    let to = role_schema(Some((false, json!({}))));
+    let err = emit_migration(&role_schema(None), &to).unwrap_err();
+    assert!(err.to_string().contains("users.role"));
+    assert!(err.to_string().contains("@default"));
+}
+
+#[test]
+fn required_tightening_needs_a_default() {
+    let from = role_schema(Some((true, json!({}))));
+    let to = role_schema(Some((false, json!({}))));
+    assert!(emit_migration(&from, &to).is_err());
+}
+
+#[test]
+fn required_tightening_backfills_only_nulls() {
+    let from = role_schema(Some((true, json!({}))));
+    let to = role_schema(Some((false, json!({"wes_default":{"expr":"'member'"}}))));
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&emit_ddl(&from).unwrap()).unwrap();
+    conn.execute_batch("INSERT INTO users VALUES (1,NULL),(2,'admin')")
+        .unwrap();
+    conn.execute_batch(&emit_migration(&from, &to).unwrap())
+        .unwrap();
+    let roles: String = conn
+        .query_row(
+            "SELECT group_concat(role ORDER BY id) FROM users",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(roles, "member,admin");
+}
