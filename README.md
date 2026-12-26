@@ -28,6 +28,8 @@ wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --out migrations/0002.sq
 wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --check
 ```
 
+When adding a required column or making a nullable column required, supply a non-NULL `@default` for existing rows. SQLite generates values for a newly added `INTEGER PRIMARY KEY` when it is the sole key column. Clock defaults such as `CURRENT_TIMESTAMP` and parenthesized expressions require a table rebuild. When tightening nullability, only existing NULL values receive the default.
+
 Apply pending `.sql` migrations to a SQLite database (tracking `(name, sha256, applied_at)` in `_wesley_migrations`):
 
 ```sh

@@ -7,6 +7,7 @@ pub mod ddl;
 pub mod ir;
 pub mod migrate;
 pub mod parity;
+mod sql;
 mod transaction;
 pub mod ts;
 

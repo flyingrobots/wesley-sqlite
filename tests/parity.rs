@@ -205,3 +205,20 @@ fn parity_detects_missing_table_column_index_and_strict_drift() {
         report.diffs
     );
 }
+
+#[test]
+fn parity_reports_missing_sqlite_prefixed_user_tables() {
+    let tmp = TempDir::new("legal_prefix");
+    let mut ir = users_ir(
+        true,
+        json!([{"name":"id","type":{"base":"Int","nullable":false,"isList":false},"directives":{}}]),
+        json!({"columns":["id"]}),
+        Value::Null,
+    );
+    ir["types"][0]["directives"]["wes_table"]["name"] = json!("sqlitefoo");
+    let report = check_parity(&ir.to_string(), tmp.path()).unwrap();
+    assert!(report
+        .diffs
+        .iter()
+        .any(|d| d.contains("sqlitefoo") && d.contains("missing")));
+}
