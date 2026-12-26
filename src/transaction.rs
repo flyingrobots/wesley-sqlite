@@ -16,23 +16,26 @@ impl Plan {
             behavior: TransactionBehavior::Deferred,
         };
         let mut open = false;
+        let mut in_trigger = false;
         let mut statements = statements(sql).peekable();
         while let Some(statement) = statements.next() {
             let text = skip_comments(statement).trim_end_matches(';').trim();
-            if text.eq_ignore_ascii_case("PRAGMA foreign_keys=OFF")
+            if in_trigger || creates_trigger(text) {
+                in_trigger = !text.eq_ignore_ascii_case("END");
+                plan.sql.push_str(statement);
+            } else if !open
+                && disables_foreign_keys(text)
                 && statements
-                    .peek()
-                    .is_some_and(|s| skip_comments(s).trim().eq_ignore_ascii_case("BEGIN;"))
+                    .next_if(|s| plan.begin(skip_comments(s).trim_end_matches(';').trim()))
+                    .is_some()
             {
                 plan.rebuild = true;
+                open = true;
             } else if plan.rebuild && text.eq_ignore_ascii_case("PRAGMA foreign_keys=ON") {
                 // Restore the caller's setting after the outer transaction.
             } else if !open && plan.begin(text) {
                 open = true;
-            } else if open
-                && (text.eq_ignore_ascii_case("COMMIT")
-                    || text.eq_ignore_ascii_case("COMMIT TRANSACTION"))
-            {
+            } else if open && ends_transaction(text) {
                 open = false;
             } else {
                 plan.sql.push_str(statement);
@@ -71,6 +74,49 @@ impl Plan {
         }
         true
     }
+}
+
+fn disables_foreign_keys(text: &str) -> bool {
+    let Some((key, value)) = text.split_once('=') else {
+        return false;
+    };
+    let mut words = key.split_ascii_whitespace();
+    words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("PRAGMA"))
+        && words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("foreign_keys"))
+        && words.next().is_none()
+        && ["OFF", "0", "FALSE", "NO"]
+            .iter()
+            .any(|v| value.trim().eq_ignore_ascii_case(v))
+}
+
+fn creates_trigger(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    if !words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("CREATE"))
+    {
+        return false;
+    }
+    let mut kind = words.next().unwrap_or_default();
+    if kind.eq_ignore_ascii_case("TEMP") || kind.eq_ignore_ascii_case("TEMPORARY") {
+        kind = words.next().unwrap_or_default();
+    }
+    kind.eq_ignore_ascii_case("TRIGGER")
+}
+
+fn ends_transaction(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("COMMIT") || w.eq_ignore_ascii_case("END"))
+        && words
+            .next()
+            .is_none_or(|w| w.eq_ignore_ascii_case("TRANSACTION"))
+        && words.next().is_none()
 }
 
 fn skip_comments(mut sql: &str) -> &str {

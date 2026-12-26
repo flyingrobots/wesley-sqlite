@@ -211,7 +211,6 @@ fn commented_transaction_preserves_trigger_and_literal() {
 }
 
 #[test]
-#[ignore = "pending transaction syntax fix"]
 fn rebuild_modes_preserve_referencing_rows() {
     for mode in [
         "IMMEDIATE",
@@ -244,7 +243,6 @@ fn rebuild_modes_preserve_referencing_rows() {
 }
 
 #[test]
-#[ignore = "pending transaction syntax fix"]
 fn transaction_end_preserves_trigger_end() {
     for end in ["END", "END TRANSACTION"] {
         let (tmp, mut conn) = fixture("");
