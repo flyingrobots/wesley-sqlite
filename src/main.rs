@@ -193,9 +193,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
 
 fn read_ir_input(ir: Option<&Path>) -> Result<String, String> {
     match ir {
-        Some(path) => {
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
-        }
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display())),
         None => {
             let mut buf = String::new();
             std::io::stdin()
@@ -262,12 +260,8 @@ fn run(cmd: &Command) -> Result<(), String> {
                     Err("schema drift detected between --from and --to".to_string())
                 }
             } else if let Some(dir) = migrations {
-                match wesley_sqlite::migrate::write_numbered_migration(
-                    dir,
-                    &sql,
-                    name.as_deref(),
-                )
-                .map_err(|e| e.to_string())?
+                match wesley_sqlite::migrate::write_numbered_migration(dir, &sql, name.as_deref())
+                    .map_err(|e| e.to_string())?
                 {
                     Some(path) => {
                         println!("wrote {}", path.display());

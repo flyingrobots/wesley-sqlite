@@ -90,10 +90,7 @@ fn introspect_db(conn: &Connection) -> Result<DbSnapshot, Error> {
         })?;
         for row in rows {
             let (name, tbl_type, wr, strict) = row?;
-            if tbl_type == "table"
-                && !name.starts_with("sqlite_")
-                && name != "_wesley_migrations"
-            {
+            if tbl_type == "table" && !name.starts_with("sqlite_") && name != "_wesley_migrations" {
                 table_flags.insert(name, (strict, wr));
             }
         }
