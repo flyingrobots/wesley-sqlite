@@ -4,12 +4,14 @@
 //! changes, and transactional 12-step table rebuilds for structural changes
 //! (primary key, column type/nullability/default, or column removal).
 
+mod defaults;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ddl::{emit_column_def, emit_index, emit_table, emit_table_with_name, ident};
-use crate::ir::{Index, Schema, Table};
+use crate::ir::{Column, Index, Schema, SqliteType, Table};
 use crate::Error;
 
 /// Emit forward SQLite migration SQL transforming `from` into `to`.
@@ -19,6 +21,7 @@ use crate::Error;
 /// # Errors
 /// Returns [`Error::MissingBackfill`] if an existing table gains a required
 /// column or tightens nullability without a default for existing rows.
+/// SQLite supplies values for a newly added single-column INTEGER PRIMARY KEY.
 pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
     let mut out = String::new();
     let mut rebuild = false;
@@ -65,28 +68,32 @@ pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
     Ok(out)
 }
 
-fn required_backfills<'a>(from: &Table, to: &'a Table) -> Result<HashMap<&'a str, &'a str>, Error> {
-    let required: HashSet<_> = from
-        .columns
-        .iter()
-        .filter(|c| !c.nullable)
-        .map(|c| c.name.as_str())
-        .collect();
+fn integer_key(table: &Table, col: &Column) -> bool {
+    col.sqlite_type == SqliteType::Integer && table.primary_key == std::slice::from_ref(&col.name)
+}
+
+fn required_backfills<'a>(from: &Table, to: &'a Table) -> Result<HashMap<&'a str, String>, Error> {
+    let previous: HashMap<_, _> = from.columns.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut backfills = HashMap::new();
     for col in &to.columns {
-        if col.nullable || required.contains(col.name.as_str()) {
+        let old = previous.get(col.name.as_str());
+        if col.nullable
+            || old.is_some_and(|c| !c.nullable)
+            || (old.is_none() && integer_key(to, col))
+        {
             continue;
         }
         let default = col
             .default
             .as_deref()
-            .map(str::trim)
-            .filter(|expr| !expr.is_empty() && !expr.eq_ignore_ascii_case("null"))
+            .and_then(defaults::backfill)
             .ok_or_else(|| Error::MissingBackfill {
                 table: to.name.clone(),
                 column: col.name.clone(),
             })?;
-        backfills.insert(col.name.as_str(), default);
+        if old.is_some() {
+            backfills.insert(col.name.as_str(), default);
+        }
     }
     Ok(backfills)
 }
@@ -131,30 +138,48 @@ fn needs_rebuild(from: &Table, to: &Table) -> bool {
     }
     // Existing columns must match in order and definition for ADD COLUMN to suffice.
     !to.columns.starts_with(&from.columns)
+        || to
+            .columns
+            .iter()
+            .skip(from.columns.len())
+            .any(|c| c.default.as_deref().is_some_and(defaults::requires_rebuild))
 }
 
 fn emit_12_step_rebuild(
     out: &mut String,
     from: &Table,
     to: &Table,
-    backfills: &HashMap<&str, &str>,
+    backfills: &HashMap<&str, String>,
 ) {
     let temp_name = format!("_{}_new", to.name);
     let temp_ident = ident(&temp_name);
     let table_ident = ident(&to.name);
 
     let from_col_names: HashSet<&str> = from.columns.iter().map(|c| c.name.as_str()).collect();
+    // Hide source names from expressions such as CASE WHEN FALSE ... so that
+    // SQLite resolves boolean keywords as it would in the destination DEFAULT.
+    let mut projection = Vec::new();
     let (common_cols, expressions): (Vec<_>, Vec<_>) = to
         .columns
         .iter()
-        .filter(|c| from_col_names.contains(c.name.as_str()))
-        .map(|c| {
+        .filter_map(|c| {
             let name = ident(&c.name);
-            let expr = match backfills.get(c.name.as_str()) {
-                Some(default) => format!("COALESCE({name}, {default})"),
-                None => name.clone(),
+            if !from_col_names.contains(c.name.as_str()) {
+                // NULL requests a fresh rowid, even if no source columns survive.
+                return integer_key(to, c).then(|| (name, "NULL".to_owned()));
+            }
+            let source = if backfills.is_empty() {
+                name.clone()
+            } else {
+                let alias = format!("_wesley_col_{}", projection.len());
+                projection.push(format!("{name} AS {alias}"));
+                alias
             };
-            (name, expr)
+            let expr = match backfills.get(c.name.as_str()) {
+                Some(default) => format!("COALESCE({source}, {default})"),
+                None => source,
+            };
+            Some((name, expr))
         })
         .unzip();
 
@@ -163,9 +188,14 @@ fn emit_12_step_rebuild(
     if !common_cols.is_empty() {
         let col_list = common_cols.join(", ");
         let select_list = expressions.join(", ");
+        let source = if projection.is_empty() {
+            table_ident.clone()
+        } else {
+            format!("(SELECT {} FROM {table_ident})", projection.join(", "))
+        };
         let _ = writeln!(
             out,
-            "INSERT INTO {temp_ident} ({col_list}) SELECT {select_list} FROM {table_ident};"
+            "INSERT INTO {temp_ident} ({col_list}) SELECT {select_list} FROM {source};"
         );
     }
 

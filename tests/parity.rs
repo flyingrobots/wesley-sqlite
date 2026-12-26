@@ -207,7 +207,6 @@ fn parity_detects_missing_table_column_index_and_strict_drift() {
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn parity_reports_missing_sqlite_prefixed_user_tables() {
     let tmp = TempDir::new("legal_prefix");
     let mut ir = users_ir(

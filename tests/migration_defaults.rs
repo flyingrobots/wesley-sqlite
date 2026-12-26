@@ -69,20 +69,17 @@ fn compare_default(source: &str, default: &str, ty: SqliteType, shadow: &str) {
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn boolean_defaults_ignore_source_names() {
     compare_default("true", "TRUE", SqliteType::Integer, "0");
     compare_default("false", "FALSE", SqliteType::Integer, "1");
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn quoted_defaults_ignore_source_names() {
     compare_default("guest", r#""guest""#, SqliteType::Text, "'admin'");
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn dynamic_defaults_populate_appended_columns() {
     for expr in [
         "CURRENT_TIMESTAMP",
@@ -106,7 +103,6 @@ fn dynamic_defaults_populate_appended_columns() {
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn equivalent_null_defaults_do_not_supply_required_values() {
     for expr in ["(NULL)", "NULL /* no value */", "(( /* x */ NuLl -- x\n ))"] {
         let mut from = users(vec![column("id", SqliteType::Integer, None)], "id");
@@ -135,7 +131,6 @@ fn equivalent_null_defaults_do_not_supply_required_values() {
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn new_integer_primary_key_is_generated_for_each_row() {
     let email = column("email", SqliteType::Text, None);
     let from = users(vec![email.clone()], "email");
@@ -154,7 +149,6 @@ fn new_integer_primary_key_is_generated_for_each_row() {
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn compound_boolean_defaults_ignore_source_names() {
     compare_default(
         "false",
@@ -165,7 +159,6 @@ fn compound_boolean_defaults_ignore_source_names() {
 }
 
 #[test]
-#[ignore = "pending default semantics fix"]
 fn bare_text_defaults_ignore_source_names() {
     compare_default("guest", "guest", SqliteType::Text, "'admin'");
 }
