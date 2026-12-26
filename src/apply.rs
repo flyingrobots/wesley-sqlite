@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::Error;
 
-const CREATE_MIGRATIONS_TABLE_SQL: &str = "\
+pub(crate) const CREATE_MIGRATIONS_TABLE_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS _wesley_migrations (
   name TEXT PRIMARY KEY,
   sha256 TEXT NOT NULL,

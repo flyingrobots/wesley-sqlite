@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,4 +127,67 @@ fn apply_refuses_modified_migration_without_partial_apply() {
         )
         .expect("query sqlite_master");
     assert_eq!(count, 0, "0002_posts.sql must not be partially applied");
+}
+
+fn run_bun(bun: &std::path::Path, dir: &std::path::Path) {
+    let bindings =
+        wesley_sqlite::emit_bindings_with_migrations(r#"{"version":"1.0.0","types":[]}"#, dir)
+            .unwrap();
+    std::fs::write(dir.join("bindings.ts"), bindings).unwrap();
+    let output = std::process::Command::new(bun)
+        .current_dir(dir)
+        .args([
+            "-e",
+            r#"import { Database } from "bun:sqlite";
+import { applyMigrations } from "./bindings.ts";
+applyMigrations(new Database("app.db", {create: true, strict: true}));"#,
+        ])
+        .output()
+        .expect("run Bun");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_epoch_seconds(dir: &std::path::Path) {
+    let conn = Connection::open(dir.join("app.db")).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM _wesley_migrations WHERE typeof(applied_at) = 'integer'
+         AND datetime(applied_at, 'unixepoch') IS NOT NULL AND applied_at > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn bun_extends_rust_migration_history() {
+    let Some(bun) = support::find_bun() else {
+        return;
+    };
+    let tmp = TempDir::new("rust_first");
+    let dir = tmp.path();
+    std::fs::write(dir.join("01.sql"), "CREATE TABLE t(id INTEGER);").unwrap();
+    apply_migrations(&dir.join("app.db"), dir).unwrap();
+    std::fs::write(dir.join("02.sql"), "INSERT INTO t VALUES (1);").unwrap();
+    run_bun(&bun, dir);
+    assert_epoch_seconds(dir);
+}
+
+#[test]
+fn rust_extends_bun_migration_history() {
+    let Some(bun) = support::find_bun() else {
+        return;
+    };
+    let tmp = TempDir::new("bun_first");
+    let dir = tmp.path();
+    std::fs::write(dir.join("01.sql"), "CREATE TABLE t(id INTEGER);").unwrap();
+    run_bun(&bun, dir);
+    std::fs::write(dir.join("02.sql"), "INSERT INTO t VALUES (1);").unwrap();
+    apply_migrations(&dir.join("app.db"), dir).unwrap();
+    assert_epoch_seconds(dir);
 }

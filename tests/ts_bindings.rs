@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -348,15 +350,6 @@ fn sha256_hex(s: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn find_bun() -> Option<PathBuf> {
-    Command::new("which")
-        .arg("bun")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
-}
-
 #[test]
 fn emit_bindings_with_migrations_embeds_sorted_sha256_and_runs_in_bun() {
     let dir = std::env::temp_dir().join(format!(
@@ -393,7 +386,7 @@ fn emit_bindings_with_migrations_embeds_sorted_sha256_and_runs_in_bun() {
     assert!(!bindings_ts.contains("README.md"));
     assert!(bindings_ts.contains("export function applyMigrations(db: Database): void"));
 
-    if let Some(bun) = find_bun() {
+    if let Some(bun) = support::find_bun() {
         std::fs::write(dir.join("db.types.ts"), types_ts).expect("write db.types.ts");
         std::fs::write(dir.join("db.bindings.ts"), bindings_ts).expect("write db.bindings.ts");
         std::fs::write(
