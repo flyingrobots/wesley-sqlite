@@ -259,3 +259,45 @@ fn transaction_end_preserves_trigger_end() {
         assert_eq!(value, "second");
     }
 }
+
+#[test]
+#[ignore = "pending SQL token handling"]
+fn pragma_spellings_preserve_referencing_rows() {
+    for pragma in [
+        "foreign_keys(OFF)",
+        "main.foreign_keys = 'off'",
+        "foreign_keys /* fk */ = 0",
+    ] {
+        let (tmp, mut conn) = fixture(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+             INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1);",
+        );
+        let sql = format!(
+            "PRAGMA {pragma}; BEGIN; DROP TABLE parent;
+            CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(1);
+            COMMIT; PRAGMA foreign_keys(ON);"
+        );
+        std::fs::write(tmp.path().join("01.sql"), sql).unwrap();
+        apply_migrations_to_connection(&mut conn, tmp.path()).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "{pragma}");
+    }
+}
+
+#[test]
+#[ignore = "pending SQL token handling"]
+fn comments_between_control_tokens_preserve_atomicity() {
+    for sql in [
+        "BEGIN; DROP TABLE obsolete; COMMIT /* end */;",
+        "BEGIN/* lock */IMMEDIATE; DROP TABLE obsolete; END -- done\n TRANSACTION;",
+    ] {
+        let (tmp, mut conn) = fixture(ABORT);
+        std::fs::write(tmp.path().join("01.sql"), sql).unwrap();
+        let err = apply_migrations_to_connection(&mut conn, tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("history blocked"), "{err}");
+        assert_rolled_back(&conn);
+    }
+}
