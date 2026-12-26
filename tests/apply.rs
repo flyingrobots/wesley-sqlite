@@ -191,3 +191,6 @@ fn rust_extends_bun_migration_history() {
     apply_migrations(&dir.join("app.db"), dir).unwrap();
     assert_epoch_seconds(dir);
 }
+
+#[path = "apply/atomic.rs"]
+mod atomic;

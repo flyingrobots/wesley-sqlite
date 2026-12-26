@@ -7,11 +7,15 @@ pub mod ddl;
 pub mod ir;
 pub mod migrate;
 pub mod parity;
+mod transaction;
 pub mod ts;
 
 /// Errors returned while reading Wesley IR or emitting SQLite DDL.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A migration completed but its history row was suppressed or changed.
+    #[error("migration `{0}` was not recorded")]
+    MigrationNotRecorded(String),
     /// Existing rows need a value for a newly required column.
     #[error("cannot make `{table}.{column}` NOT NULL without a backfill. Provide a non-null @default or keep the column nullable")]
     MissingBackfill {
