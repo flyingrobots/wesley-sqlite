@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -127,12 +129,12 @@ fn apply_refuses_modified_migration_without_partial_apply() {
     assert_eq!(count, 0, "0002_posts.sql must not be partially applied");
 }
 
-fn run_bun(dir: &std::path::Path) {
+fn run_bun(bun: &std::path::Path, dir: &std::path::Path) {
     let bindings =
         wesley_sqlite::emit_bindings_with_migrations(r#"{"version":"1.0.0","types":[]}"#, dir)
             .unwrap();
     std::fs::write(dir.join("bindings.ts"), bindings).unwrap();
-    let output = std::process::Command::new("bun")
+    let output = std::process::Command::new(bun)
         .current_dir(dir)
         .args([
             "-e",
@@ -164,21 +166,27 @@ fn assert_epoch_seconds(dir: &std::path::Path) {
 
 #[test]
 fn bun_extends_rust_migration_history() {
+    let Some(bun) = support::find_bun() else {
+        return;
+    };
     let tmp = TempDir::new("rust_first");
     let dir = tmp.path();
     std::fs::write(dir.join("01.sql"), "CREATE TABLE t(id INTEGER);").unwrap();
     apply_migrations(&dir.join("app.db"), dir).unwrap();
     std::fs::write(dir.join("02.sql"), "INSERT INTO t VALUES (1);").unwrap();
-    run_bun(dir);
+    run_bun(&bun, dir);
     assert_epoch_seconds(dir);
 }
 
 #[test]
 fn rust_extends_bun_migration_history() {
+    let Some(bun) = support::find_bun() else {
+        return;
+    };
     let tmp = TempDir::new("bun_first");
     let dir = tmp.path();
     std::fs::write(dir.join("01.sql"), "CREATE TABLE t(id INTEGER);").unwrap();
-    run_bun(dir);
+    run_bun(&bun, dir);
     std::fs::write(dir.join("02.sql"), "INSERT INTO t VALUES (1);").unwrap();
     apply_migrations(&dir.join("app.db"), dir).unwrap();
     assert_epoch_seconds(dir);
