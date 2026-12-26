@@ -90,10 +90,7 @@ fn introspect_db(conn: &Connection) -> Result<DbSnapshot, Error> {
         })?;
         for row in rows {
             let (name, tbl_type, wr, strict) = row?;
-            if tbl_type == "table"
-                && !name.starts_with("sqlite_")
-                && name != "_wesley_migrations"
-            {
+            if tbl_type == "table" && !name.starts_with("sqlite_") && name != "_wesley_migrations" {
                 table_flags.insert(name, (strict, wr));
             }
         }
@@ -104,7 +101,7 @@ fn introspect_db(conn: &Connection) -> Result<DbSnapshot, Error> {
     {
         let mut stmt = conn.prepare(
             "SELECT name FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_wesley_migrations' \
+             WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name != '_wesley_migrations' \
              ORDER BY name",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;

@@ -84,7 +84,11 @@ fn parity_passes_after_additive_alter_table_and_index_migration() {
     write_numbered_migration(tmp.path(), &mig_v2, Some("add_bio")).expect("write 0002");
 
     let report = check_parity(&v2.to_string(), tmp.path()).expect("check_parity");
-    assert!(report.is_match(), "expected parity match, got: {:?}", report.diffs);
+    assert!(
+        report.is_match(),
+        "expected parity match, got: {:?}",
+        report.diffs
+    );
 }
 
 #[test]
@@ -118,7 +122,11 @@ fn parity_passes_after_12_step_structural_rebuild() {
     write_numbered_migration(tmp.path(), &mig_v2, Some("rebuild_pk")).expect("write 0002");
 
     let report = check_parity(&v2.to_string(), tmp.path()).expect("check_parity");
-    assert!(report.is_match(), "expected parity match, got: {:?}", report.diffs);
+    assert!(
+        report.is_match(),
+        "expected parity match, got: {:?}",
+        report.diffs
+    );
 }
 
 #[test]
@@ -138,7 +146,10 @@ fn parity_detects_missing_table_column_index_and_strict_drift() {
     let report = check_parity(&ir.to_string(), tmp_missing.path()).expect("check_parity");
     assert!(!report.is_match());
     assert!(
-        report.diffs.iter().any(|d| d.contains("table `users`: missing in migrated DB")),
+        report
+            .diffs
+            .iter()
+            .any(|d| d.contains("table `users`: missing in migrated DB")),
         "diffs: {:?}",
         report.diffs
     );
@@ -153,7 +164,10 @@ fn parity_detects_missing_table_column_index_and_strict_drift() {
     let report = check_parity(&ir.to_string(), tmp_col.path()).expect("check_parity");
     assert!(!report.is_match());
     assert!(
-        report.diffs.iter().any(|d| d.contains("column #1 mismatch")),
+        report
+            .diffs
+            .iter()
+            .any(|d| d.contains("column #1 mismatch")),
         "diffs: {:?}",
         report.diffs
     );
@@ -168,7 +182,10 @@ fn parity_detects_missing_table_column_index_and_strict_drift() {
     let report = check_parity(&ir.to_string(), tmp_idx.path()).expect("check_parity");
     assert!(!report.is_match());
     assert!(
-        report.diffs.iter().any(|d| d.contains("index `idx_users_email` mismatch")),
+        report
+            .diffs
+            .iter()
+            .any(|d| d.contains("index `idx_users_email` mismatch")),
         "diffs: {:?}",
         report.diffs
     );
@@ -187,4 +204,21 @@ fn parity_detects_missing_table_column_index_and_strict_drift() {
         "diffs: {:?}",
         report.diffs
     );
+}
+
+#[test]
+fn parity_reports_missing_sqlite_prefixed_user_tables() {
+    let tmp = TempDir::new("legal_prefix");
+    let mut ir = users_ir(
+        true,
+        json!([{"name":"id","type":{"base":"Int","nullable":false,"isList":false},"directives":{}}]),
+        json!({"columns":["id"]}),
+        Value::Null,
+    );
+    ir["types"][0]["directives"]["wes_table"]["name"] = json!("sqlitefoo");
+    let report = check_parity(&ir.to_string(), tmp.path()).unwrap();
+    assert!(report
+        .diffs
+        .iter()
+        .any(|d| d.contains("sqlitefoo") && d.contains("missing")));
 }

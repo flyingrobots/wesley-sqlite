@@ -28,11 +28,17 @@ wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --out migrations/0002.sq
 wesley-sqlite migrate --from v1.ir.json --to v2.ir.json --check
 ```
 
+When adding a required column or making a nullable column required, supply a non-NULL `@default` for existing rows. SQLite generates values for a newly added `INTEGER PRIMARY KEY` when it is the sole key column. Clock defaults such as `CURRENT_TIMESTAMP` and parenthesized expressions require a table rebuild. When tightening nullability, only existing NULL values receive the default.
+
 Apply pending `.sql` migrations to a SQLite database (tracking `(name, sha256, applied_at)` in `_wesley_migrations`):
 
 ```sh
 wesley-sqlite apply --db app.db --migrations migrations/
 ```
+
+The Rust CLI and generated Bun `applyMigrations` commit each generated migration file and its history row together. If a rebuild or the history insert fails, the file rolls back and earlier files stay applied. Fix the cause and rerun the migration.
+
+Generated SQL wraps all changes in one transaction when any table needs rebuilding. The runners manage that transaction themselves, restore the connection's foreign key setting, and recognize older files with separate rebuild blocks. Checksums still cover the original file bytes. Regenerate Bun bindings to use the updated runner.
 
 ## Agent Skill
 

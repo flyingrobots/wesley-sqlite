@@ -4,19 +4,27 @@
 //! changes, and transactional 12-step table rebuilds for structural changes
 //! (primary key, column type/nullability/default, or column removal).
 
+mod defaults;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ddl::{emit_column_def, emit_index, emit_table, emit_table_with_name, ident};
-use crate::ir::{Index, Schema, Table};
+use crate::ir::{Column, Index, Schema, SqliteType, Table};
 use crate::Error;
 
 /// Emit forward SQLite migration SQL transforming `from` into `to`.
 ///
 /// Returns an empty string when `from` and `to` represent the same schema.
-pub fn emit(from: &Schema, to: &Schema) -> String {
+///
+/// # Errors
+/// Returns [`Error::MissingBackfill`] if an existing table gains a required
+/// column or tightens nullability without a default for existing rows.
+/// SQLite supplies values for a newly added single-column INTEGER PRIMARY KEY.
+pub fn emit(from: &Schema, to: &Schema) -> Result<String, Error> {
     let mut out = String::new();
+    let mut rebuild = false;
 
     let from_tables: HashMap<&str, &Table> =
         from.tables.iter().map(|t| (t.name.as_str(), t)).collect();
@@ -42,20 +50,55 @@ pub fn emit(from: &Schema, to: &Schema) -> String {
                 if from_table == &to_table {
                     continue;
                 }
-                emit_table_diff(&mut out, from_table, to_table);
+                let backfills = required_backfills(from_table, to_table)?;
+                if needs_rebuild(from_table, to_table) {
+                    rebuild = true;
+                    emit_12_step_rebuild(&mut out, from_table, to_table, &backfills);
+                } else {
+                    emit_additive_diff(&mut out, from_table, to_table);
+                }
             }
         }
     }
 
-    out
+    if rebuild {
+        out.insert_str(0, "PRAGMA foreign_keys=OFF;\nBEGIN;\n");
+        out.push_str("COMMIT;\nPRAGMA foreign_keys=ON;\n");
+    }
+    Ok(out)
 }
 
-fn emit_table_diff(out: &mut String, from: &Table, to: &Table) {
-    if needs_rebuild(from, to) {
-        emit_12_step_rebuild(out, from, to);
-        return;
-    }
+fn integer_key(table: &Table, col: &Column) -> bool {
+    col.sqlite_type == SqliteType::Integer && table.primary_key == std::slice::from_ref(&col.name)
+}
 
+fn required_backfills<'a>(from: &Table, to: &'a Table) -> Result<HashMap<&'a str, String>, Error> {
+    let previous: HashMap<_, _> = from.columns.iter().map(|c| (c.name.as_str(), c)).collect();
+    let mut backfills = HashMap::new();
+    for col in &to.columns {
+        let old = previous.get(col.name.as_str());
+        if col.nullable
+            || old.is_some_and(|c| !c.nullable)
+            || (old.is_none() && integer_key(to, col))
+        {
+            continue;
+        }
+        let default = col
+            .default
+            .as_deref()
+            .and_then(defaults::backfill)
+            .ok_or_else(|| Error::MissingBackfill {
+                table: to.name.clone(),
+                column: col.name.clone(),
+            })?;
+        if old.is_some() {
+            backfills.insert(col.name.as_str(), default);
+        }
+    }
+    Ok(backfills)
+}
+
+fn emit_additive_diff(out: &mut String, from: &Table, to: &Table) {
     // Additive columns (appended at the end).
     let tbl = ident(&to.name);
     for col in &to.columns[from.columns.len()..] {
@@ -94,37 +137,65 @@ fn needs_rebuild(from: &Table, to: &Table) -> bool {
         return true;
     }
     // Existing columns must match in order and definition for ADD COLUMN to suffice.
-    if to.columns[..from.columns.len()] != from.columns[..] {
-        return true;
-    }
-    // SQLite ADD COLUMN cannot add a NOT NULL column without a DEFAULT.
-    to.columns[from.columns.len()..]
-        .iter()
-        .any(|c| !c.nullable && c.default.is_none())
+    !to.columns.starts_with(&from.columns)
+        || to
+            .columns
+            .iter()
+            .skip(from.columns.len())
+            .any(|c| c.default.as_deref().is_some_and(defaults::requires_rebuild))
 }
 
-fn emit_12_step_rebuild(out: &mut String, from: &Table, to: &Table) {
+fn emit_12_step_rebuild(
+    out: &mut String,
+    from: &Table,
+    to: &Table,
+    backfills: &HashMap<&str, String>,
+) {
     let temp_name = format!("_{}_new", to.name);
     let temp_ident = ident(&temp_name);
     let table_ident = ident(&to.name);
 
     let from_col_names: HashSet<&str> = from.columns.iter().map(|c| c.name.as_str()).collect();
-    let common_cols: Vec<String> = to
+    // Hide source names from expressions such as CASE WHEN FALSE ... so that
+    // SQLite resolves boolean keywords as it would in the destination DEFAULT.
+    let mut projection = Vec::new();
+    let (common_cols, expressions): (Vec<_>, Vec<_>) = to
         .columns
         .iter()
-        .filter(|c| from_col_names.contains(c.name.as_str()))
-        .map(|c| ident(&c.name))
-        .collect();
+        .filter_map(|c| {
+            let name = ident(&c.name);
+            if !from_col_names.contains(c.name.as_str()) {
+                // NULL requests a fresh rowid, even if no source columns survive.
+                return integer_key(to, c).then(|| (name, "NULL".to_owned()));
+            }
+            let source = if backfills.is_empty() {
+                name.clone()
+            } else {
+                let alias = format!("_wesley_col_{}", projection.len());
+                projection.push(format!("{name} AS {alias}"));
+                alias
+            };
+            let expr = match backfills.get(c.name.as_str()) {
+                Some(default) => format!("COALESCE({source}, {default})"),
+                None => source,
+            };
+            Some((name, expr))
+        })
+        .unzip();
 
-    out.push_str("PRAGMA foreign_keys=OFF;\n");
-    out.push_str("BEGIN;\n");
     emit_table_with_name(out, &temp_name, to, false);
 
     if !common_cols.is_empty() {
         let col_list = common_cols.join(", ");
+        let select_list = expressions.join(", ");
+        let source = if projection.is_empty() {
+            table_ident.clone()
+        } else {
+            format!("(SELECT {} FROM {table_ident})", projection.join(", "))
+        };
         let _ = writeln!(
             out,
-            "INSERT INTO {temp_ident} ({col_list}) SELECT {col_list} FROM {table_ident};"
+            "INSERT INTO {temp_ident} ({col_list}) SELECT {select_list} FROM {source};"
         );
     }
 
@@ -134,9 +205,6 @@ fn emit_12_step_rebuild(out: &mut String, from: &Table, to: &Table) {
     for index in &to.indexes {
         emit_index(out, &to.name, index);
     }
-
-    out.push_str("COMMIT;\n");
-    out.push_str("PRAGMA foreign_keys=ON;\n");
 }
 
 /// Write `sql` as the next numbered `NNNN_<slug>.sql` migration in `migrations_dir`.
