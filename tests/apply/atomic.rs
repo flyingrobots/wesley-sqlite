@@ -209,3 +209,55 @@ fn commented_transaction_preserves_trigger_and_literal() {
         .unwrap();
     assert_eq!(value, ";COMMIT;");
 }
+
+#[test]
+#[ignore = "pending transaction syntax fix"]
+fn rebuild_modes_preserve_referencing_rows() {
+    for mode in [
+        "IMMEDIATE",
+        "EXCLUSIVE TRANSACTION",
+        "DEFERRED",
+        "TRANSACTION",
+    ] {
+        let (tmp, mut conn) = fixture(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE child(pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1);",
+        );
+        let sql = format!(
+            "PRAGMA foreign_keys=OFF; BEGIN {mode};
+            CREATE TABLE replacement(id INTEGER PRIMARY KEY);
+            INSERT INTO replacement SELECT * FROM parent;
+            DROP TABLE parent; ALTER TABLE replacement RENAME TO parent;
+            COMMIT; PRAGMA foreign_keys=ON;"
+        );
+        std::fs::write(tmp.path().join("01.sql"), sql).unwrap();
+        apply_migrations_to_connection(&mut conn, tmp.path()).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "{mode}");
+        assert!(conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
+            .unwrap());
+    }
+}
+
+#[test]
+#[ignore = "pending transaction syntax fix"]
+fn transaction_end_preserves_trigger_end() {
+    for end in ["END", "END TRANSACTION"] {
+        let (tmp, mut conn) = fixture("");
+        let sql = format!(
+            "BEGIN; CREATE TEMP TRIGGER audit AFTER INSERT ON b BEGIN
+            UPDATE a SET v='first'; UPDATE a SET v='second'; END;
+            INSERT INTO b VALUES ('3'); {end};"
+        );
+        std::fs::write(tmp.path().join("01.sql"), sql).unwrap();
+        apply_migrations_to_connection(&mut conn, tmp.path()).unwrap();
+        let value: String = conn
+            .query_row("SELECT v FROM a", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "second");
+    }
+}
